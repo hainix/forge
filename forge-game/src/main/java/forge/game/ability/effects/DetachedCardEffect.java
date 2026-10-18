@@ -9,6 +9,9 @@ import forge.game.player.Player;
 //Example: Commander Effect
 public class DetachedCardEffect extends Card {
     private Card card; //card linked to effect
+    // moxgate (hookfacts): this is the effect Player.createCompanionEffect parks in the command zone for a companion,
+    // told apart from the commander effect and the other card-linked effects without matching the localized name.
+    private boolean companionEffect;
 
     public DetachedCardEffect(Card card0, String name0) {
         super(card0.getOwner().getGame().nextCardId(), card0.getPaperCard(), card0.getOwner().getGame());
@@ -41,10 +44,19 @@ public class DetachedCardEffect extends Card {
         this.renderForUi = from.renderForUi;
         this.setName(from.getName());
         this.setGamePieceType(GamePieceType.EFFECT);
+        this.companionEffect = from.companionEffect;
         if(from.getGame() == game) {
             this.setOwner(from.getOwner());
             this.setEffectSource(from.getEffectSource());
         }
+    }
+
+    public boolean isCompanionEffect() {
+        return companionEffect;
+    }
+
+    public void setCompanionEffect(boolean companionEffect) {
+        this.companionEffect = companionEffect;
     }
 
     @Override
