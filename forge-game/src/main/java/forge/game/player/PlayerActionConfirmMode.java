@@ -10,6 +10,8 @@ public enum PlayerActionConfirmMode {
     ChangeZoneToAltDestination,
     ChangeZoneFromAltSource,
     ChangeZoneGeneral,
+    /** moxgate 0093: the "Fail to find / keep looking?" ask after a search pick is declined (ChangeZoneEffect). */
+    ChangeZoneKeepSearching,
     BidLife,
     OptionalChoose,
     Tribute,
