@@ -1437,7 +1437,9 @@ public class HumanCostDecision extends CostDecisionMakerBase {
 
         if (totalPower) {
             final int i = Integer.parseInt(totalP);
-            final InputSelectCardsFromList inp = new InputSelectCardsFromList(controller, 0, typeList.size(), typeList, ability);
+            // moxgate (hookfacts): the threshold rides on the input (tally; the message only prints it for CostExile), so a
+            // host reading the window does not parse it back out of the cost type string above
+            final InputSelectCardsFromList inp = new InputSelectCardsFromList(controller, 0, typeList.size(), typeList, ability, "TotalPower", i);
             inp.setMessage(Localizer.getInstance().getMessage("lblSelectACreatureToTap"));
             inp.setCancelAllowed(true);
             inp.showAndWait();
