@@ -238,8 +238,8 @@ public class PlayerControllerHuman extends PlayerController implements IGameCont
     }
 
     @Override
-    public void playSpellAbilityNoStack(final SpellAbility effectSA, final boolean canSetupTargets) {
-        PlaySpellAbility.playSpellAbilityNoStack(this, player, effectSA, !canSetupTargets);
+    public boolean playSpellAbilityNoStack(final SpellAbility effectSA, final boolean canSetupTargets) {
+        return PlaySpellAbility.playSpellAbilityNoStack(this, player, effectSA, !canSetupTargets);
     }
 
     @Override
@@ -2559,7 +2559,10 @@ public class PlayerControllerHuman extends PlayerController implements IGameCont
 
         // assign divided as you choose values
         if (result && size > 0 && amount > 0) {
-            if (currentAbility.hasParam("DividedUpTo")) {
+            // moxgate: "up to that many" (Lathiel): the player chooses the amount to distribute, and the division must
+            // cover THAT amount, not the maximum X (br-20261103-34414b).
+            final boolean dividedUpTo = currentAbility.hasParam("DividedUpTo");
+            if (dividedUpTo) {
                 amount = chooseNumber(currentAbility, localizer.getMessage("lblHowMany"), size, amount);
             }
             if (size == 1) {
@@ -2591,7 +2594,9 @@ public class PlayerControllerHuman extends PlayerController implements IGameCont
                 for (GameEntity e : targets) {
                     currentAbility.addDividedAllocation(e, vResult.get(GameEntityView.get(e)));
                 }
-                if (currentAbility.getStillToDivide() > 0) {
+                // moxgate: for "up to", getStillToDivide() is X minus what was allocated, so it stays positive for
+                // every chosen amount below X and the trigger was dropped (CR 603.3d). Compare to the chosen amount.
+                if (dividedUpTo ? currentAbility.getTotalDividedValue() < amount : currentAbility.getStillToDivide() > 0) {
                     return false;
                 }
             }
