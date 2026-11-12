@@ -66,7 +66,9 @@ public final class InputSelectCardsForConvokeOrImprovise extends InputSelectMany
         sb.append(TextUtil.concatNoSpace("Choose ", cardType, " to tap for ", description, ".\nRemaining mana cost is ", remainingCost.toString()));
 
         if (maxSelectable != null) {
-            sb.append(". You may select up to ").append(chosenCards.size() - maxSelectable).append(" more ").append(cardType).append("(s).");
+            // moxgate 0094: the remaining allowance is max minus chosen; stock subtracted the other way round, so a
+            // three-pick allowance opened at "You may select up to -3 more creature(s)."
+            sb.append(". You may select up to ").append(maxSelectable - chosenCards.size()).append(" more ").append(cardType).append("(s).");
         }
         return sb.toString();
     }
