@@ -1248,7 +1248,12 @@ public class CardState implements GameObject, IHasSVars, ITranslatable {
 
     public void resetOriginalHost(Card oldHost) {
         for (final CardTraitBase ctb : getTraits()) {
-            if (ctb.isIntrinsic() && oldHost.equals(ctb.getOriginalHost())) {
+            // moxgate 0116 (br-20261105-24zmoo): a token made by a COPY effect (Ultron copying Prototype Portal) carries
+            // traits whose card state is still the ORIGINAL's, not oldHost's, so matching on oldHost left them reporting
+            // isCopiedTrait() with getOriginalHost() = the original: Imprint then exiled "with" the original and the token's
+            // ability found nothing. Every intrinsic trait that does not belong to this state's own card is the token's own.
+            if (ctb.isIntrinsic() && (oldHost.equals(ctb.getOriginalHost())
+                    || ctb.getOriginalHost() != null && !getCard().equals(ctb.getOriginalHost()))) {
                 // only update traits with undesired host or SVar lookup would fail
                 ctb.setCardState(this);
             }
