@@ -49,6 +49,25 @@ public final class InputSelectTargets extends InputSyncronizedBase {
     public boolean hasCancelled() { return bCancel; }
     public boolean hasPressedOk() { return bOk; }
 
+    // moxgate patch 0087: typed read access to the window's constructor state, so a host never has to
+    // reflect into private fields (a renamed field is a compile error here, not a silent null there).
+    /** The engine's own "this window must be answered" flag: a trigger or must-target ability with candidates. */
+    public boolean isMandatory() { return mandatory; }
+    /** The cards the window offers, read-only. */
+    public List<Card> getChoices() { return java.util.Collections.unmodifiableList(choices); }
+    /** The ability being targeted. */
+    public SpellAbility getSpellAbility() { return sa; }
+    /** An exact number of targets owed, or null when the ability's own min/max apply. */
+    public Integer getNumTargets() { return numTargets; }
+    /** The divided-as-you-choose values still to hand out (live, read-only), or null when not divided. */
+    public Collection<Integer> getDivisionValues() {
+        return divisionValues == null ? null : java.util.Collections.unmodifiableCollection(divisionValues);
+    }
+    /** The caller's extra target filter, or null. */
+    public Predicate<GameObject> getFilter() { return filter; }
+    /** True when the window refuses players outright and ends after one card (a must-target-filtered pick). */
+    public boolean isMustTargetFiltered() { return mustTargetFiltered; }
+
     public InputSelectTargets(final PlayerControllerHuman controller, final List<Card> choices, final SpellAbility sa, final boolean mandatory, Integer numTargets, Collection<Integer> divisionValues, Predicate<GameObject> filter, boolean mustTargetFiltered) {
         super(controller);
         this.choices = choices;
@@ -184,138 +203,9 @@ public final class InputSelectTargets extends InputSyncronizedBase {
             return false;
         }
 
-        // TODO should use sa.canTarget(card) instead?
-        // it doesn't have messages
-
-        if (sa.isSpell() && sa.getHostCard().isAura()) {
-            String msg = card.cantBeAttachedMsg(sa.getHostCard(), sa);
-            if (msg != null) {
-                showMessage(sa.getHostCard() + " - " + msg);
-                return false;
-            }
-        }
-        //If the card is not a valid target
-        if (!card.canBeTargetedBy(sa)) {
-            showMessage(sa.getHostCard() + " - Cannot target this card (Shroud? Protection? Restrictions).");
-            return false;
-        }
-
-        // If the cards can't share a creature type
-        if (tgt.isWithoutSameCreatureType() && lastTarget != null && card.sharesCreatureTypeWith(lastTarget)) {
-            showMessage(sa.getHostCard() + " - Cannot target this card (should not share a creature type)");
-            return false;
-        }
-        // If the cards share a creature type
-        if (tgt.isWithSameCreatureType() && lastTarget != null && !card.sharesCreatureTypeWith(lastTarget)) {
-            showMessage(sa.getHostCard() + " - Cannot target this card (should share a creature type)");
-            return false;
-        }
-
-        // If the cards share a card type
-        if (tgt.isWithSameCardType() && lastTarget != null && !card.sharesCardTypeWith(lastTarget)) {
-            showMessage(sa.getHostCard() + " - Cannot target this card (should share a Card type)");
-            return false;
-        }
-
-        if (sa.hasParam("MaxTotalTargetCMC")) {
-            int maxTotalCMC = tgt.getMaxTotalCMC(sa.getHostCard(), sa);
-            if (maxTotalCMC > 0) {
-                int soFar = Aggregates.sum(sa.getTargets().getTargetCards(), Card::getCMC);
-                if (!sa.isTargeting(card)) {
-                    soFar += card.getCMC();
-                }
-                if (soFar > maxTotalCMC) {
-                    showMessage(sa.getHostCard() + " - Cannot target this card (mana value limit exceeded)");
-                    return false;
-                }
-            }
-        }
-
-        if (sa.hasParam("MaxTotalTargetPower")) {
-            int maxTotalPower = tgt.getMaxTotalPower(sa.getHostCard(), sa);
-            if (maxTotalPower > 0) {
-                int soFar = Aggregates.sum(sa.getTargets().getTargetCards(), Card::getNetPower);
-                if (!sa.isTargeting(card)) {
-                    soFar += card.getNetPower();
-                }
-                if (soFar > maxTotalPower) {
-                    showMessage(sa.getHostCard() + " - Cannot target this card (power limit exceeded)");
-                    return false;
-                }
-            }
-        }
-
-        // If all cards must have same controllers
-        if (tgt.isSameController()) {
-            final List<Player> targetedControllers = new ArrayList<>();
-            for (final GameObject o : targets) {
-                if (o instanceof Card) {
-                    final Player p = ((Card) o).getController();
-                    targetedControllers.add(p);
-                }
-            }
-            if (!targetedControllers.isEmpty() && !targetedControllers.contains(card.getController())) {
-                showMessage(sa.getHostCard() + " - Cannot target this card (must have same controller)");
-                return false;
-            }
-        }
-
-        // If all cards must have different controllers
-        if (tgt.isDifferentControllers() || tgt.isForEachPlayer()) {
-            final List<Player> targetedControllers = new ArrayList<>();
-            for (final GameObject o : targets) {
-                if (o instanceof Card) {
-                    final Player p = ((Card) o).getController();
-                    targetedControllers.add(p);
-                }
-            }
-            if (targetedControllers.contains(card.getController())) {
-                showMessage(sa.getHostCard() + " - Cannot target this card (must have different controllers)");
-                return false;
-            }
-        }
-
-        // If all cards must have equal toughness
-        if (tgt.isEqualToughness()) {
-            final List<Integer> tgtTs = new ArrayList<>();
-            for (final GameObject o : targets) {
-                if (o instanceof Card) {
-                    final Integer cmc = ((Card) o).getNetToughness();
-                    tgtTs.add(cmc);
-                }
-            }
-            if (!tgtTs.isEmpty() && !tgtTs.contains(card.getNetToughness())) {
-                showMessage(sa.getHostCard() + " - Cannot target this card (must have equal toughness)");
-                return false;
-            }
-        }
-
-        // If all cards must have different mana values
-        if (tgt.isDifferentCMC()) {
-            final List<Integer> targetedCMCs = new ArrayList<>();
-            for (final GameObject o : targets) {
-                if (o instanceof Card) {
-                    final Integer cmc = ((Card) o).getCMC();
-                    targetedCMCs.add(cmc);
-                }
-            }
-            if (targetedCMCs.contains(card.getCMC())) {
-                showMessage(sa.getHostCard() + " - Cannot target this card (must have different mana values)");
-                return false;
-            }
-        }
-
-        if (tgt.isDifferentNames()) {
-            for (final GameObject o : targets) {
-                if (o instanceof Card c && c.sharesNameWith(card)) {
-                    showMessage(sa.getHostCard() + " - Cannot target this card (must have different names)");
-                    return false;
-                }
-            }
-        }
-
-        if (!choices.contains(card)) {
-            showMessage(sa.getHostCard() + " - The selected card is not " + Lang.nounWithAmount(1, tgt.getValidDesc()) + ".");
+        final String refusal = cardRefusal(card, targets, lastTarget);
+        if (refusal != null) {
+            showMessage(sa.getHostCard() + " - " + refusal);
             return false;
         }
 
@@ -333,6 +223,216 @@ public final class InputSelectTargets extends InputSyncronizedBase {
             }
         }
         return true;
+    }
+
+    /**
+     * moxgate patch 0087: why {@code card} cannot be picked as a target in this window right now, or
+     * {@code null} when it can. The text is what the window shows after "{host} - ". Pure: nothing is
+     * selected, shown or mutated, and a card that is ALREADY a target is not special-cased (selecting
+     * one toggles it off, which {@link #onCardSelected} handles before asking this).
+     *
+     * <p>The cumulative tests (a total mana value / power cap, same or different controllers, equal
+     * toughness, different mana values or names, a shared creature or card type) read the picks made
+     * SO FAR, passed in as {@code picked} (and {@code last}, the most recent card among them): the live
+     * window passes its own, {@link #refusalGiven} passes a caller's staged list.
+     */
+    private String cardRefusal(final Card card, final Collection<? extends GameEntity> picked, final Card last) {
+        // TODO should use sa.canTarget(card) instead?
+        // it doesn't have messages
+
+        if (sa.isSpell() && sa.getHostCard().isAura()) {
+            String msg = card.cantBeAttachedMsg(sa.getHostCard(), sa);
+            if (msg != null) {
+                return msg;
+            }
+        }
+        //If the card is not a valid target
+        if (!card.canBeTargetedBy(sa)) {
+            return "Cannot target this card (Shroud? Protection? Restrictions).";
+        }
+
+        // If the cards can't share a creature type
+        if (tgt.isWithoutSameCreatureType() && last != null && card.sharesCreatureTypeWith(last)) {
+            return "Cannot target this card (should not share a creature type)";
+        }
+        // If the cards share a creature type
+        if (tgt.isWithSameCreatureType() && last != null && !card.sharesCreatureTypeWith(last)) {
+            return "Cannot target this card (should share a creature type)";
+        }
+
+        // If the cards share a card type
+        if (tgt.isWithSameCardType() && last != null && !card.sharesCardTypeWith(last)) {
+            return "Cannot target this card (should share a Card type)";
+        }
+
+        if (sa.hasParam("MaxTotalTargetCMC")) {
+            int maxTotalCMC = tgt.getMaxTotalCMC(sa.getHostCard(), sa);
+            if (maxTotalCMC > 0) {
+                int soFar = Aggregates.sum(cardsOf(picked), Card::getCMC);
+                if (!picked.contains(card)) {
+                    soFar += card.getCMC();
+                }
+                if (soFar > maxTotalCMC) {
+                    return "Cannot target this card (mana value limit exceeded)";
+                }
+            }
+        }
+
+        if (sa.hasParam("MaxTotalTargetPower")) {
+            int maxTotalPower = tgt.getMaxTotalPower(sa.getHostCard(), sa);
+            if (maxTotalPower > 0) {
+                int soFar = Aggregates.sum(cardsOf(picked), Card::getNetPower);
+                if (!picked.contains(card)) {
+                    soFar += card.getNetPower();
+                }
+                if (soFar > maxTotalPower) {
+                    return "Cannot target this card (power limit exceeded)";
+                }
+            }
+        }
+
+        // If all cards must have same controllers
+        if (tgt.isSameController()) {
+            final List<Player> targetedControllers = new ArrayList<>();
+            for (final GameObject o : picked) {
+                if (o instanceof Card) {
+                    final Player p = ((Card) o).getController();
+                    targetedControllers.add(p);
+                }
+            }
+            if (!targetedControllers.isEmpty() && !targetedControllers.contains(card.getController())) {
+                return "Cannot target this card (must have same controller)";
+            }
+        }
+
+        // If all cards must have different controllers
+        if (tgt.isDifferentControllers() || tgt.isForEachPlayer()) {
+            final List<Player> targetedControllers = new ArrayList<>();
+            for (final GameObject o : picked) {
+                if (o instanceof Card) {
+                    final Player p = ((Card) o).getController();
+                    targetedControllers.add(p);
+                }
+            }
+            if (targetedControllers.contains(card.getController())) {
+                return "Cannot target this card (must have different controllers)";
+            }
+        }
+
+        // If all cards must have equal toughness
+        if (tgt.isEqualToughness()) {
+            final List<Integer> tgtTs = new ArrayList<>();
+            for (final GameObject o : picked) {
+                if (o instanceof Card) {
+                    final Integer cmc = ((Card) o).getNetToughness();
+                    tgtTs.add(cmc);
+                }
+            }
+            if (!tgtTs.isEmpty() && !tgtTs.contains(card.getNetToughness())) {
+                return "Cannot target this card (must have equal toughness)";
+            }
+        }
+
+        // If all cards must have different mana values
+        if (tgt.isDifferentCMC()) {
+            final List<Integer> targetedCMCs = new ArrayList<>();
+            for (final GameObject o : picked) {
+                if (o instanceof Card) {
+                    final Integer cmc = ((Card) o).getCMC();
+                    targetedCMCs.add(cmc);
+                }
+            }
+            if (targetedCMCs.contains(card.getCMC())) {
+                return "Cannot target this card (must have different mana values)";
+            }
+        }
+
+        if (tgt.isDifferentNames()) {
+            for (final GameObject o : picked) {
+                if (o instanceof Card c && c.sharesNameWith(card)) {
+                    return "Cannot target this card (must have different names)";
+                }
+            }
+        }
+
+        if (!choices.contains(card)) {
+            return "The selected card is not " + Lang.nounWithAmount(1, tgt.getValidDesc()) + ".";
+        }
+        return null;
+    }
+
+    /**
+     * moxgate patch 0087: whether this window would take {@code card} as a target if it were selected,
+     * ignoring whether it is already targeted (the exact test {@link #onCardSelected} applies before it
+     * adds one). A pure query for hosts that must answer "may this be aimed at here?" without driving the
+     * input.
+     */
+    public boolean acceptsCard(final Card card) {
+        return cardRefusal(card, targets, lastTarget) == null;
+    }
+
+    private static List<Card> cardsOf(final Collection<? extends GameEntity> picked) {
+        final List<Card> cards = new ArrayList<>();
+        for (final GameEntity ge : picked) {
+            if (ge instanceof Card c) {
+                cards.add(c);
+            }
+        }
+        return cards;
+    }
+
+    /**
+     * moxgate patch 0087: why {@code card} would be refused if it were selected AFTER the picks in
+     * {@code picked} (in click order; the last card in it plays the part of the window's own most
+     * recent target), or {@code null} when it would be taken. The same test {@link #onCardSelected}
+     * applies, against a caller's pick list instead of the window's own: a host answers "would this
+     * staged set be legal?" without driving the input or touching the picks the window holds.
+     */
+    public String refusalGiven(final Card card, final List<? extends GameEntity> picked) {
+        Card last = null;
+        for (final GameEntity ge : picked) {
+            if (ge instanceof Card c) {
+                last = c;
+            }
+        }
+        return cardRefusal(card, picked, last);
+    }
+
+    /** moxgate patch 0087: why {@code player} cannot be picked here, or {@code null} (no test reads other picks). */
+    public String refusalGiven(final Player player) {
+        return playerRefusal(player);
+    }
+
+    /**
+     * moxgate patch 0087: why {@code player} cannot be picked as a target here, or {@code null} when it
+     * can. Same contract as {@link #cardRefusal}.
+     */
+    private String playerRefusal(final Player player) {
+        if (player.hasLost()) {
+            return "Cannot target this player - already lost.";
+        }
+
+        //TODO return the correct reason to display
+        if (sa.isSpell() && sa.getHostCard().isAura() && !player.canBeAttached(sa.getHostCard(), sa)) {
+            return "Cannot enchant this player (Hexproof? Protection? Restrictions?).";
+        }
+        if (!sa.canTarget(player) || mustTargetFiltered) {
+            return "Cannot target this player (Hexproof? Protection? Restrictions?).";
+        }
+        if (filter != null && !filter.test(player)) {
+            return "Cannot target this player (Hexproof? Protection? Restrictions?).";
+        }
+        return null;
+    }
+
+    /**
+     * moxgate patch 0087: whether this window would take {@code player} as a target if selected, ignoring
+     * whether it is already targeted: a seat that has lost, an Aura it cannot be attached by,
+     * {@code sa.canTarget} (refused wholesale when {@code mustTargetFiltered}), then the window's own
+     * filter, in that order. {@link #onPlayerSelected} applies this same test.
+     */
+    public boolean acceptsPlayer(final Player player) {
+        return playerRefusal(player) == null;
     }
 
     @Override
@@ -361,22 +461,9 @@ public final class InputSelectTargets extends InputSyncronizedBase {
             return;
         }
 
-        if (player.hasLost()) {
-            showMessage(sa.getHostCard() + " - Cannot target this player - already lost.");
-            return;
-        }
-
-        //TODO return the correct reason to display
-        if (sa.isSpell() && sa.getHostCard().isAura() && !player.canBeAttached(sa.getHostCard(), sa)) {
-            showMessage(sa.getHostCard() + " - Cannot enchant this player (Hexproof? Protection? Restrictions?).");
-            return;
-        }
-        if (!sa.canTarget(player) || mustTargetFiltered) {
-            showMessage(sa.getHostCard() + " - Cannot target this player (Hexproof? Protection? Restrictions?).");
-            return;
-        }
-        if (filter != null && !filter.test(player)) {
-            showMessage(sa.getHostCard() + " - Cannot target this player (Hexproof? Protection? Restrictions?).");
+        final String refusal = playerRefusal(player);
+        if (refusal != null) {
+            showMessage(sa.getHostCard() + " - " + refusal);
             return;
         }
 
