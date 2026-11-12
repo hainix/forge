@@ -101,13 +101,20 @@ public class InputConfirmMulligan extends InputSyncronizedBase {
     }
 
     /**
+     * moxgate patch 0088: the card this window lets the player click in hand (currently just Serum Powder), as one
+     * public predicate so the host's Keep/Mulligan window asks the engine instead of repeating the name.
+     */
+    public static boolean acceptsHandClick(final Card c) {
+        return c != null && "Serum Powder".equals(c.getName());
+    }
+
+    /**
      * When a card selected at the time of mulligan (currently affects just Serum Powder).
      */
     @Override
     protected boolean onCardSelected(final Card c0, final List<Card> otherCardsToSelect, final ITriggerEvent triggerEvent) {
         final boolean fromHand = player.getZone(ZoneType.Hand).contains(c0);
-        final boolean isSerumPowder = c0.getName().equals("Serum Powder");
-        if (!isSerumPowder || !fromHand) {
+        if (!acceptsHandClick(c0) || !fromHand) {
             return false;
         }
 
