@@ -37,7 +37,6 @@ import forge.game.trigger.Trigger;
 import forge.game.trigger.TriggerType;
 import forge.game.zone.ZoneType;
 import forge.util.ComparatorUtil;
-import forge.util.IterableUtil;
 
 public class ComputerUtilAbility {
     public static CardCollection getAvailableLandsToPlay(final Game game, final Player player) {
@@ -73,12 +72,47 @@ public class ComputerUtilAbility {
         CardCollection all = new CardCollection(player.getCardsIn(ZoneType.Hand));
 
         all.addAll(player.getCardsIn(ZoneType.Graveyard));
+        // moxgate: Hand and Graveyard are the zones this scan gathers per-player instead of
+        // game-wide (Library/Command/Exile/Battlefield below all are), so a MayPlay grant reaching
+        // into ANOTHER player's hand (Sen Triplets) or graveyard (Coram, the Undertaker; Mischievous
+        // Lookout; any "cast from any graveyard" grant) never enters the scan and the play is never
+        // offered, to the AI or (through forge-host's offer path) to a human. Add other players'
+        // hand and graveyard cards exactly when THIS player holds a MayPlay option on them; the
+        // per-card check is a small map filter over a handful of cards. Library is already covered
+        // (top card of every player) and the remaining zones are game-wide.
+        for (Player p : game.getPlayers()) {
+            if (p.equals(player)) {
+                continue;
+            }
+            // snapshot copies, not the live zone views -- the same idiom as the own-hand line above;
+            // an in-flight zone change mid-iteration must not throw out of the offer scan
+            for (ZoneType zt : new ZoneType[] { ZoneType.Hand, ZoneType.Graveyard }) {
+                for (Card c : new CardCollection(p.getCardsIn(zt))) {
+                    if (!c.mayPlay(player).isEmpty()) {
+                        all.add(c);
+                    }
+                }
+            }
+        }
+        // moxgate: outside-the-game cards (Wish cycle, Karn the Great Creator -2) are playable via a
+        // MayPlay static scoped to the Sideboard zone, but the scan never gathered Sideboard, so the
+        // play was never offered. Add the player's own sideboard cards only when they hold a MayPlay.
+        for (Card c : new CardCollection(player.getCardsIn(ZoneType.Sideboard))) {
+            if (!c.mayPlay(player).isEmpty()) {
+                all.add(c);
+            }
+        }
         for (Player p : game.getPlayers()) {
             if (!p.getCardsIn(ZoneType.Library).isEmpty()) {
                 all.add(p.getCardsIn(ZoneType.Library).get(0));
             }
         }
-        all.addAll(IterableUtil.filter(player.getCardsIn(ZoneType.Command), c -> !c.isImmutable() || c.isEmblem()));
+        // moxgate: forge-2.0.15 narrowed this to the scanning player's own command zone minus Effects
+        // (!isImmutable() || isEmblem()). A command-zone Effect that names the player as activator
+        // (Nafs Asp's pay-up, owned by the OPPONENT) is a real play for a human, and AvailableActions.plays
+        // is the one list every host offer/stop decision consumes, so the game-wide Command scan of the
+        // earlier pins stays (see patch 0039, StopOfferParityTest command-effect rows).
+        all.addAll(game.getCardsIn(ZoneType.Command));
         all.addAll(game.getCardsIn(ZoneType.Exile));
         all.addAll(game.getCardsIn(ZoneType.Battlefield));
         return all;
@@ -86,6 +120,9 @@ public class ComputerUtilAbility {
 
     public static List<SpellAbility> getSpellAbilities(final CardCollectionView all, final Player activator) {
         final List<SpellAbility> spellAbilities = Lists.newArrayList();
+        // moxgate 0039: the enumeration is read-only, so every card's getAllPossibleAbilities shares one static-mode
+        // index (each ability's StaticAbilityAlternativeCost lookup was an all-statics walk).
+        try (forge.game.staticability.StaticModeIndex.Scope ignored = forge.game.staticability.StaticModeIndex.open()) {
         for (final Card c : all) {
             Multimap<SpellAbility, SpellAbility> unhiddenAltCost = ArrayListMultimap.create();
             List<SpellAbility> possible = c.getAllPossibleAbilities(activator, false, unhiddenAltCost);
@@ -96,6 +133,7 @@ public class ComputerUtilAbility {
                 }
             }
             spellAbilities.addAll(possible);
+        }
         }
         return spellAbilities;
     }
