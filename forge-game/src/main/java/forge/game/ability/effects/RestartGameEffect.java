@@ -44,6 +44,7 @@ public class RestartGameEffect extends SpellAbilityEffect {
         trigHandler.suppressMode(TriggerType.ChangesZone);
         // Avoid Psychic Surgery trigger in new game
         trigHandler.suppressMode(TriggerType.Shuffled);
+        try { // moxgate 0072: both suppressions are released in the finally, so a throw cannot silence zone-change triggers for good
 
         game.getPhaseHandler().restart();
         game.getUntap().clearCommands();
@@ -101,15 +102,29 @@ public class RestartGameEffect extends SpellAbilityEffect {
         // first splits a merged or melded commander, and catches one that another player controlled
         for (Player p : players) {
             for (Card c : CardLists.filter(p.getCardsIn(ZoneType.Library), Card::isCommander)) {
-                action.moveTo(ZoneType.Command, c, sa, AbilityKey.newMap());
+                final Card moved = action.moveTo(ZoneType.Command, c, sa, AbilityKey.newMap());
+                // moxgate 0072: the move makes a NEW card object; point the commander list at it. Otherwise
+                // getCommanders() keeps the stale library object (same id), so the commander reads "in the library"
+                // and its command-zone cast and commander-damage tracking look at a dead card. The list matches by id,
+                // so the old entry goes first.
+                if (moved != null && moved != c && moved.getOwner() == p) {
+                    for (final Card listed : new java.util.ArrayList<>(p.getCommanders())) {
+                        if (listed.getId() == moved.getId() && listed != moved) {
+                            p.removeCommander(listed);
+                            p.addCommander(moved);
+                        }
+                    }
+                }
             }
             if (!p.getCommanders().isEmpty()) {
                 p.createCommanderEffect();
             }
         }
 
-        trigHandler.clearSuppression(TriggerType.Shuffled);
-        trigHandler.clearSuppression(TriggerType.ChangesZone);
+        } finally {
+            trigHandler.clearSuppression(TriggerType.Shuffled);
+            trigHandler.clearSuppression(TriggerType.ChangesZone);
+        }
 
         game.resetTurnOrder();
         game.setAge(GameStage.RestartedByKarn);
