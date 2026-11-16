@@ -90,6 +90,10 @@ public class DiscoverEffect extends SpellAbilityEffect {
                                 StringUtils.capitalize(Localizer.getInstance().getMessage("lblHandZone")));
                 final boolean play = p.getController().confirmAction(sa, null, prompt, options, found, params);
                 boolean cancel = false;
+                // moxgate 0134: CR 701.57a, "If you don't cast the exiled card, put it into your hand." The free cast can
+                // fail after the player chose Cast (an unpayable additional cost such as Thalia's tax, no legal target,
+                // a cancelled payment), and then the card must still reach the hand.
+                boolean cast = false;
 
                 if (play) {
                     // get basic spells (no flashback, etc.)
@@ -128,6 +132,7 @@ public class DiscoverEffect extends SpellAbilityEffect {
                             }
 
                             if (p.getController().playSaFromPlayEffect(tgtSA)) {
+                                cast = true;
                                 final Card played = tgtSA.getHostCard();
                                 // add remember successfully played here if ever needed
                                 final Zone zone = game.getCardState(played).getZone();
@@ -140,7 +145,15 @@ public class DiscoverEffect extends SpellAbilityEffect {
                         }
                     }
                 }
-                if (!play || cancel) changeZone(new CardCollection(found), ZoneType.Hand, game, sa);
+                if (play && !cancel && !cast) {
+                    // A rolled-back cast leaves the card in exile (possibly as a fresh object): move whatever is there now.
+                    final Card left = game.getCardState(found);
+                    if (left != null && left.isInZone(ZoneType.Exile)) {
+                        changeZone(new CardCollection(left), ZoneType.Hand, game, sa);
+                    }
+                } else if (!play || cancel) {
+                    changeZone(new CardCollection(found), ZoneType.Hand, game, sa);
+                }
             }
 
             // Put the rest on the bottom in a random order.
