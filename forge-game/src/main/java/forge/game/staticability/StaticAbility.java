@@ -553,7 +553,10 @@ public class StaticAbility extends CardTraitBase implements IIdentifiable, Clone
     }
 
     public int getMayPlayTurn() {
-        return mayPlayTurn + (int)this.hostCard.getGame().getStack().getSpellsCastThisTurn().stream().filter(sp -> this.equals(sp.getMayPlay())).count();
+        // moxgate 0135 (br-20261117-schzv8): a cast also uses the limited grant it was paired with (a free or alternative-cost option that
+        // grants no zone permission of its own, e.g. Dracogenesis riding on Rivaz of the Claw), not only the grant whose option it carries.
+        return mayPlayTurn + (int)this.hostCard.getGame().getStack().getSpellsCastThisTurn().stream().filter(sp -> this.equals(sp.getMayPlay())
+                || (sp.getMayPlayOption() != null && this.equals(sp.getMayPlayOption().getZoneGrantor()))).count();
     }
 
     public void incMayPlayTurn() {

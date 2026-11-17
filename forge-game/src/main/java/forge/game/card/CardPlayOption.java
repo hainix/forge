@@ -24,18 +24,33 @@ public final class CardPlayOption {
     private final boolean withFlash;
     private final boolean grantsZonePermissions;
     private final Cost altManaCost;
+    // moxgate 0135 (br-20261117-schzv8): for a cost-only option (MayPlayDontGrantZonePermissions) on a card that sits in a zone
+    // it needs a permission to be cast from, the grant that permission came from. Set only on the per-cast copy
+    // GameActionUtil.getMayPlaySpellOptions builds; StaticAbility.getMayPlayTurn counts the cast against that grant's limit.
+    private final StaticAbility zoneGrantor;
 
     public CardPlayOption(final PlayerCollection players, final StaticAbility sta, final boolean withoutManaCost, final Cost altManaCost, final boolean withFlash, final boolean grantZonePermissions) {
-        this(players, sta, withoutManaCost ? PayManaCost.NO : PayManaCost.YES, altManaCost, withFlash, grantZonePermissions);
+        this(players, sta, withoutManaCost ? PayManaCost.NO : PayManaCost.YES, altManaCost, withFlash, grantZonePermissions, null);
     }
     private CardPlayOption(final PlayerCollection players, final StaticAbility sta, final PayManaCost payManaCost, final Cost altManaCost, final boolean withFlash,
-                           final boolean grantZonePermissions) {
+                           final boolean grantZonePermissions, final StaticAbility zoneGrantor) {
         this.players = players;
         this.sta = sta;
         this.payManaCost = payManaCost;
         this.withFlash = withFlash;
         this.grantsZonePermissions = grantZonePermissions;
         this.altManaCost = altManaCost;
+        this.zoneGrantor = zoneGrantor;
+    }
+
+    /** This option as used together with {@code grantor}, the static that lets the card be cast from its zone. */
+    public CardPlayOption withZoneGrantor(final StaticAbility grantor) {
+        return new CardPlayOption(players, sta, payManaCost, altManaCost, withFlash, grantsZonePermissions, grantor);
+    }
+
+    /** The grant whose permission this cast uses (a cost-only option's partner), or null. */
+    public StaticAbility getZoneGrantor() {
+        return zoneGrantor;
     }
 
 
