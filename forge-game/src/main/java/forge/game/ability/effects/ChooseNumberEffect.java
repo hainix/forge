@@ -63,7 +63,7 @@ public class ChooseNumberEffect extends SpellAbilityEffect {
             }
             Integer chosen;
             if (random) {
-                chosen = MyRandom.getRandom().nextInt((max - min) + 1) + min;
+                chosen = MyRandom.nextIntBetween(min, max);
                 //TODO more useful notify for RepeatEach -> ChooseNumber with random
                 p.getGame().getAction().notifyOfValue(sa, p, Integer.toString(chosen), null);
             } else {

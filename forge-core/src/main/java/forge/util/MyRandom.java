@@ -87,6 +87,28 @@ public class MyRandom {
     }
 
     /**
+     * moxgate: a uniform int in {@code [0, bound)}, or {@code 0} when {@code bound <= 0}. {@code Random.nextInt(bound)}
+     * throws "bound must be positive" for a zero or negative bound, and an AI choice computes its bound from game state
+     * (life / 3, a card's Max, a max - min span) where it can reach zero; one such throw ended a whole 4-seat game. A
+     * bound with no room has exactly one sensible answer, the lowest, so callers add their own offset ({@code + 1},
+     * {@code + min}) to land on the card's minimum. For a positive bound this is exactly {@code getRandom().nextInt(bound)}
+     * (same draw, same value).
+     */
+    public static int nextIntBelow(final int bound) {
+        return bound <= 0 ? 0 : getRandom().nextInt(bound);
+    }
+
+    /**
+     * moxgate: a uniform int in {@code [min, max]} inclusive, {@code min} when the range is empty ({@code max <= min}).
+     * The span is computed in {@code long} and capped at the largest bound an int draw takes ({@code (max - min) + 1}
+     * overflows to a negative bound for a range wider than an int: no card has one, the cap only keeps it from throwing).
+     * For an ordinary range this is exactly {@code getRandom().nextInt((max - min) + 1) + min}.
+     */
+    public static int nextIntBetween(final int min, final int max) {
+        return max <= min ? min : min + getRandom().nextInt((int) Math.min((long) max - min + 1L, Integer.MAX_VALUE));
+    }
+
+    /**
      * Gets the random.
      * 
      * @return the random
