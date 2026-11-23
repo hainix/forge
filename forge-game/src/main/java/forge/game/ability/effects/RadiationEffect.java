@@ -22,10 +22,9 @@ public class RadiationEffect extends SpellAbilityEffect {
         for (final Player p : getTargetPlayers(sa)) {
             if (!p.isInGame()) continue;
 
+            // moxgate 0140: a negative amount is 0 (CR 107.1b); it used to REMOVE that many rad counters
             if (num >= 1) {
                 p.addRadCounters(num, player, table);
-            } else {
-                p.removeRadCounters(-num);
             }
         }
         table.replaceCounterEffect(game, sa);
