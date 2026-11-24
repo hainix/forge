@@ -40,27 +40,48 @@ public class InputPayManaOfCostPayment extends InputPayMana {
     private static final long serialVersionUID = 3467312982164195091L;
     private ManaConversionMatrix extraMatrix;
 
+    // moxgate (br-20261031-0ej00r follow-up): the Phyrexian life click is a window mutation like a pool or land click,
+    // so it joins the window's serial queue (applied in the order made, never concurrently with another payment), and
+    // "the pip is paid" and "its 2 life is tallied" are one step to everything that completes the window: done() takes the
+    // same lock, so a thread that reaches onStateChanged between the two cannot read a tally of 0 and pay the pip free.
+    private final Object phyLock = new Object();
+
+    /** moxgate test seam: runs between a Phyrexian pip being paid and its 2 life being tallied (null in production). */
+    public static volatile Runnable moxAfterPhyrexianPipPaid = null;
+
     @Override
     protected final void onPlayerSelected(Player selected, final ITriggerEvent triggerEvent) {
         if (player == selected) {
-            if (player.canPayLife(this.phyLifeToLose + 2, this.effect, saPaidFor)) {
-                if (manaCost.payPhyrexian()) {
-                    saPaidFor.setSpendPhyrexianMana(true);
-                    this.phyLifeToLose += 2;
-                } else if (player.hasKeyword("PayLifeInsteadOf:B") && manaCost.hasAnyKind(ManaAtom.BLACK)) {
-                    manaCost.decreaseShard(ManaCostShard.BLACK, 1);
-                    this.phyLifeToLose += 2;
+            runSerially(() -> {
+                if (isFinished()) {
+                    return;
                 }
-            }
-
-            this.showMessage();
+                synchronized (phyLock) {
+                    if (player.canPayLife(this.phyLifeToLose + 2, this.effect, saPaidFor)) {
+                        if (manaCost.payPhyrexian()) {
+                            final Runnable seam = moxAfterPhyrexianPipPaid;
+                            if (seam != null) {
+                                seam.run();
+                            }
+                            saPaidFor.setSpendPhyrexianMana(true);
+                            this.phyLifeToLose += 2;
+                        } else if (player.hasKeyword("PayLifeInsteadOf:B") && manaCost.hasAnyKind(ManaAtom.BLACK)) {
+                            manaCost.decreaseShard(ManaCostShard.BLACK, 1);
+                            this.phyLifeToLose += 2;
+                        }
+                    }
+                }
+                this.showMessage();
+            });
         }
     }
 
     @Override
     protected void done() {
-        if (this.phyLifeToLose > 0) {
-            player.payLife(this.phyLifeToLose, saPaidFor, this.effect);
+        synchronized (phyLock) {
+            if (this.phyLifeToLose > 0) {
+                player.payLife(this.phyLifeToLose, saPaidFor, this.effect);
+            }
         }
     }
 
