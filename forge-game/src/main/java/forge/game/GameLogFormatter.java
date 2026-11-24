@@ -34,11 +34,9 @@ public class GameLogFormatter extends IGameEventVisitor.Base<GameLogEntry> {
 
     @Override
     public GameLogEntry visit(GameEventGameOutcome ev) {
-        // Match Duration
-        if (log.getMatchStartMillis() >= 0) { // defend against it somehow still never being set
-            long durationMillis = System.currentTimeMillis() - log.getMatchStartMillis();
-            log.add(GameLogEntryType.GAME_OUTCOME, localizer.getMessage("lblMatchDuration") + " " + formatDuration(durationMillis));
-        }
+        // moxgate patch 0027 (third hunk): no "Match Duration" row. It is an English string measured from the
+        // first TurnBegan seen by THIS JVM, so a restored match (restart, checkpoint) would report only the time
+        // since the resume, and the client renders GAME_OUTCOME rows verbatim.
 
         // Turn number counted from the starting player
         int lastTurn = (int)Math.ceil((float)ev.lastTurnNumber() / 2.0);
@@ -86,6 +84,9 @@ public class GameLogFormatter extends IGameEventVisitor.Base<GameLogEntry> {
 
     @Override
     public GameLogEntry visit(GameEventSpellAbilityCast event) {
+        if (event.si() == null || event.si().getActivatingPlayer() == null) {
+            return null;
+        }
         String player = event.si().getActivatingPlayer().getName();
         String action = event.sa().isSpell() ? localizer.getMessage("lblCast")
                 : event.si().isTrigger() ? localizer.getMessage("lblTriggered")
@@ -334,7 +335,12 @@ public class GameLogFormatter extends IGameEventVisitor.Base<GameLogEntry> {
     public void recieve(GameEvent ev) {
         GameLogEntry le = ev.visit(this);
         if (le != null) {
-            log.add(le);
+            // moxgate patch 0027 (second hunk): stamp the entry with its originating
+            // event's identity (see GameLogEntry.withEvent, patch 0027) — this is the
+            // one point where both the event and the finished entry are in hand.
+            // Entries a visit() adds directly via log.add(type, message) (e.g. the
+            // GameOutcome extra lines) bypass the stamp by design: meta is optional.
+            log.add(le.withEvent(ev));
         }
     }
 }
