@@ -32,6 +32,10 @@ import org.apache.commons.lang3.tuple.Pair;
 
 import java.util.*;
 import java.util.Map.Entry;
+// moxgate patch 0005: the concurrent card-DB indexes (br-20260801-carddb-race-drops-deck-cards).
+// Upstream (7228162) independently added ConcurrentHashMap/ConcurrentSkipListMap here for its own
+// lazy-loading rework, so this patch no longer needs to add them itself; BiPredicate is upstream's
+// own, unrelated addition for setPreferredLanguageAvailability.
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.function.BiPredicate;
@@ -46,29 +50,73 @@ public final class CardDb implements ICardDatabase, IDeckGenPool {
     public static final String FlagSeparator = "\t";
     public static final Comparator<CardRules> CARD_RULES_NAME_COMPARATOR = Comparator.comparing(CardRules::getPreInitName, String.CASE_INSENSITIVE_ORDER);
 
+    // moxgate patch 0005 (br-20260930-carddb-lazyload-lock-inversion): the ONE process-wide monitor
+    // for every lazy card load. StaticData.lazyLoadLock is this same object. Before, the CardDb
+    // instance monitor (loadCard and the nameMissLoader getters) and StaticData.lazyLoadLock were two
+    // locks taken in OPPOSITE orders: lazyLoadCard -> loadCard held lazyLoadLock then wanted the
+    // CardDb monitor, while getRulesOrElseUnsupported -> getRules -> lazyLoad held the CardDb monitor
+    // then wanted lazyLoadLock. Concurrent snapshot restores after a deploy deadlocked on it in
+    // production. One lock cannot be acquired in two orders; Java monitors are reentrant, so nested
+    // entries from the same thread stay free.
+    public static final Object LOAD_LOCK = new Object();
+
+    // moxgate patch 0005 (br-20260801-carddb-race-drops-deck-cards): every one of these indexes is
+    // CONCURRENT, and that is load-bearing — do not "simplify" them back to TreeMap/HashMap.
+    //
+    // These were plain TreeMaps/HashMaps because loadCard used to run exactly once, at boot, on one
+    // thread. Under the lazy card DB it runs at GAME START on however many threads start games at
+    // once (both hosts load lazily since 554a39bbc). Two threads mutating a TreeMap concurrently do
+    // not merely trip the fail-fast ConcurrentModificationException — they CORRUPT the red-black
+    // tree. Measured, from a test that reproduces it in seconds: NPEs thrown from inside TreeMap
+    // itself ("Cannot read field 'left' because 'r' is null", "Cannot assign field 'color' because
+    // 'this.root' is null"). That distinction is the whole severity of the bug: a CME is caught by
+    // the caller's catch(Throwable) and degrades to one dropped card, but a corrupted tree stays
+    // corrupted for the life of the JVM and throws from arbitrary UNRELATED reads afterwards.
+    //
+    // Holding LOAD_LOCK in the writers (loadCard and the three nameMissLoader-triggering getters) gives
+    // the compound clear-then-refill in reIndex() its atomicity. It cannot help the ~20 other
+    // getters that read these maps directly, on the game thread, without any lock — locking all of
+    // those would be a lock-ordering hazard and a standing invitation to miss the next one. Making
+    // the containers themselves concurrent fixes every reader at once, structurally, including
+    // readers added later by an upstream bump.
+    //
+    // ConcurrentSkipListMap preserves the sorted/comparator semantics the TreeMaps were chosen for
+    // (CASE_INSENSITIVE_ORDER, CARD_RULES_NAME_COMPARATOR); the synchronizedListMultimap wrappers
+    // keep Guava's multimap contract while making the backing map safe. Reads are lock-free and
+    // weakly consistent — an iteration never throws and never sees a corrupt node, which is exactly
+    // the property the old maps lacked.
     // need this to obtain cardReference by name+set+artindex
-    // Lazy card loading appends to these maps mid-game, serialized by StaticData's load
-    // lock; concurrent map implementations keep lock-free point reads safe against those writes.
-    private final ListMultimap<String, PaperCard> allCardsByName = Multimaps.newListMultimap(new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER), Lists::newArrayList);
+    // moxgate patch 0005: wrapped in Multimaps.synchronizedListMultimap on top of upstream's own
+    // ConcurrentSkipListMap-backed multimap (7228162 already moved these off TreeMap/HashMap for its
+    // own lazy-loading rework). The backing map being concurrent is not enough by itself: Guava's
+    // ListMultimap does a get-list-then-mutate-list dance per key, and the per-key ArrayList it
+    // lazily creates is not itself thread-safe, so two threads racing to loadCard() the same key can
+    // still corrupt or drop entries in the VALUE list even though the map is concurrent — the
+    // wrapper is what makes that compound operation atomic (br-20260801-carddb-race-drops-deck-cards).
+    // artPrefs (upstream leaves it a plain HashMap) is made concurrent for the same reason: it is
+    // written from setPreferredArt() while lazily-loaded cards on other threads may read it.
+    private final ListMultimap<String, PaperCard> allCardsByName = Multimaps.synchronizedListMultimap(
+            Multimaps.newListMultimap(new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER), Lists::newArrayList));
     private final Map<String, CardRules> rulesByPrimaryName;
     private final Map<String, CardRules> rulesByAltName = new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER);
-    private final ListMultimap<CardRules, PaperCard> allCardsByRules = Multimaps.newListMultimap(new ConcurrentSkipListMap<>(CARD_RULES_NAME_COMPARATOR), Lists::newArrayList);
+    private final ListMultimap<CardRules, PaperCard> allCardsByRules = Multimaps.synchronizedListMultimap(
+            Multimaps.newListMultimap(new ConcurrentSkipListMap<>(CARD_RULES_NAME_COMPARATOR), Lists::newArrayList));
     private final Map<CardRules, PaperCard> uniqueCardsByRules = new ConcurrentSkipListMap<>(CARD_RULES_NAME_COMPARATOR);
     private final Map<String, ICardFace> facesByName = new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER);
     private final Map<String, String> normalizedNames = new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER);
-    private static final Map<String, String> artPrefs = Maps.newHashMap();
+    private static final Map<String, String> artPrefs = new ConcurrentHashMap<>();
     /**
      * Map of flavor names to the identifier of the functional variant on which they appear in their respective card rules.
      */
     private final Map<String, String> flavorNameMappings = new ConcurrentHashMap<>();
     private final Map<String, PaperCard> uniqueCardsByFlavorName = new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER);
 
-    private final Map<String, Integer> artIds = Maps.newHashMap();
+    private final Map<String, Integer> artIds = new ConcurrentHashMap<>();
 
     private final CardEdition.Collection editions;
     private final Set<String> filtered;
 
-    private final Map<String, Boolean> nonLegendaryCreatureNames = Maps.newHashMap();
+    private final Map<String, Boolean> nonLegendaryCreatureNames = new ConcurrentHashMap<>();
 
     public enum CardArtPreference implements Comparator<CardEdition> {
         LATEST_ART_ALL_EDITIONS(false, true, false),
@@ -363,6 +411,35 @@ public final class CardDb implements ICardDatabase, IDeckGenPool {
         }
     }
 
+    // moxgate patch 0008: lazy-DB name-miss fallback. Under LOAD_CARD_SCRIPTS_LAZILY
+    // (the in-browser host; see patch 0005) only deck-referenced cards are loaded, so
+    // an engine effect that resolves a card BY NAME at runtime (CopyPermanent's
+    // DefinedName$, Clone, Play, MakeCard) silently found nothing — e.g. Mutable
+    // Explorer's "create a tapped Mutavault token" made no token when Mutavault was
+    // in neither deck. StaticData wires this to attemptToLoadCard after construction;
+    // it stays null on the eager server host (byte-identical behavior there).
+    private java.util.function.Consumer<String> nameMissLoader = null;
+
+    public void setNameMissLoader(java.util.function.Consumer<String> loader) {
+        this.nameMissLoader = loader;
+    }
+
+    // moxgate patch 0005: CardRules.supplyPlaceholderFaces' failure, verbatim —
+    // "Missing placeholder face for 'x'; Cannot find 'Regrowth'!". Group 1 is the face that has
+    // to be loaded before the card can be. See the heal in loadCard for why we read it from here.
+    private static final java.util.regex.Pattern PLACEHOLDER_FACE_MISS =
+            java.util.regex.Pattern.compile("Cannot find '(.+)'!");
+
+    /** moxgate patch 0005: the face name inside a placeholder-face failure, or null when the
+     *  message is not one (in which case the caller must not try to heal). */
+    private static String placeholderFaceNameFromMessage(String message) {
+        if (message == null) {
+            return null;
+        }
+        java.util.regex.Matcher m = PLACEHOLDER_FACE_MISS.matcher(message);
+        return m.find() ? m.group(1) : null;
+    }
+
     public CardDb(Map<String, CardRules> rules, CardEdition.Collection editions0, Set<String> filteredCards) {
         this.filtered = filteredCards;
         this.rulesByPrimaryName = rules;
@@ -523,16 +600,127 @@ public final class CardDb implements ICardDatabase, IDeckGenPool {
         nonLegendaryCreatureNames.clear();
     }
 
+    // moxgate patch 0005: LOCKED on LOAD_LOCK, and it must stay that way
+    // (br-20260801-carddb-race-drops-deck-cards). This method MUTATES every index in this
+    // CardDb and then ITERATES two of them in reIndex(). None of the backing collections is
+    // thread-safe: allCardsByName/allCardsByRules are Guava ListMultimaps over TreeMaps, and
+    // uniqueCardsByRules/flavorNameMappings are plain TreeMap/HashMap.
+    //
+    // Before the lazy card DB this ran once, at boot, on one thread. It now runs at GAME START on
+    // however many threads start games at once (both hosts load lazily since 554a39bbc), which put
+    // a process-wide mutable structure under real concurrency for the first time.
+    //
+    // What it actually did in production: two threads in here at once corrupted the red-black
+    // trees outright — measured NPEs from inside TreeMap itself ("Cannot read field 'left' because
+    // 'r' is null", "Cannot assign field 'color' because 'this.root' is null"), not just the
+    // fail-fast ConcurrentModificationException. A CME is caught and degrades to a dropped card;
+    // a corrupted TreeMap stays corrupted for the life of the JVM and throws from arbitrary later
+    // reads. Every caller wraps this in catch(Throwable) and turns it into null, so the visible
+    // symptom was "DeckFactory: skipping unknown card" — a player dealt a deck missing real cards
+    // (31 across 8 decks at a concurrency of TWO), and a dropped COMMANDER runs the whole match as
+    // Constructed at 20 life with no command zone.
+    //
+    // LOAD_LOCK is the correct scope: it is what the reads below lock on, so a writer here excludes a
+    // reader mid-iteration. It is process-wide, so the two CardDbs (commonCards/variantCards) do
+    // serialise against each other, which is the price of one lock with no ordering to invert
+    // (see LOAD_LOCK). This is a cache-MISS path — serializing it briefly is enormously
+    // cheaper than silently deleting cards or poisoning the DB.
     public void loadCard(String cardName, String setCode, CardRules cr) {
+        synchronized (LOAD_LOCK) {
+            loadCardLocked(cardName, setCode, cr);
+        }
+    }
+
+    private void loadCardLocked(String cardName, String setCode, CardRules cr) {
         // @leriomaggio: This method is called when lazy-loading is set
         // OR if a card is trying to load from an edition its not from
         //System.out.println("[LOG]: (Lazy) Loading Card: " + cardName);
+
+        // moxgate patch 0005: ALREADY-LOADED GUARD — loadCard is NOT idempotent upstream, and
+        // without this the lazy path leaks without bound (br-20260801-carddb-race-drops-deck-cards).
+        //
+        // addSetCard() derives each new print's art index from the artIds counter and INCREMENTS it,
+        // so re-loading a card does not replace its prints, it appends a fresh duplicate set of
+        // them. Measured: each redundant loadCard("Lightning Bolt", null, ...) added 62 more
+        // PaperCards — 64 prints became 2,544 after 40 calls, and the whole-DB count climbed ~62 per
+        // call, forever. In a long-lived shared host JVM that is unbounded memory growth, and every
+        // getAllCards()/art-preference scan over an affected card gets linearly slower with it.
+        //
+        // A redundant call is NOT hypothetical, and concurrency is what makes it routine:
+        // StaticData.attemptToLoadCard has no already-loaded check, and our callers only reach it
+        // after a getCard() MISS. Under the lazy DB, N game-setup threads starting at once all miss
+        // on the same card before any of them finishes loading it, so all N perform a full duplicate
+        // load. Serializing loadCard (above) makes those calls sequential rather than corrupting —
+        // it does not make them stop happening. This guard is what makes the 2nd..Nth call free.
+        //
+        // Keyed on allCardsByName — "this card already has prints in the DB" — because that is the
+        // exact state a redundant load would duplicate. Deliberately NOT rulesByPrimaryName: that
+        // map is handed to the constructor ALREADY FULL on the eager host (StaticData passes every
+        // parsed CardRules), so keying on it would short-circuit every call there, including the
+        // legitimate one. allCardsByName is empty at construction and filled only by addCard(), so
+        // it means the same thing on both hosts.
+        //
+        // setCode is honored: a request for a SPECIFIC edition is the documented "card is trying to
+        // load from an edition it's not from" case and must still be able to add that print, so only
+        // the setCode == null form — which is what both lazy call sites use, via
+        // StaticData.attemptToLoadCard(name) — short-circuits.
+        if (setCode == null && allCardsByName.containsKey(cardName)) {
+            return;
+        }
         if (cr.hasPlaceholderFaces()) {
             try {
                 cr.supplyPlaceholderFaces(facesByName);
             } catch (NoSuchElementException e) {
-                e.printStackTrace();
-                return;
+                // moxgate patch 0005: LOAD the missing face, then retry — do not give up.
+                //
+                // A placeholder face is resolved out of facesByName, which under the lazy DB holds
+                // only what something has ALREADY loaded. When the face is itself a separate named
+                // card (Secrets of Strixhaven's whole Emeritus cycle: "Emeritus of Abundance //
+                // Regrowth", "// Ancestral Recall", "// Swords to Plowshares") nothing ever loads
+                // it on its own, so this catch fired on EVERY attempt and the front card stayed
+                // unresolvable for the life of the JVM. Because the failure is swallowed here and
+                // returns normally, no caller could even see it to retry: our lazy-safe helpers
+                // (DeckFactory.resolveCard, CardDbLookup.uniqueByName) just saw a load that "worked"
+                // and a getCard that still missed.
+                //
+                // Invisible on the eager host — it parses every card, so the face is always present
+                // — which is why this only went live when the lazy DB was defaulted ON for the
+                // cloud host (2026-07-31). It then took out SOLO SNAPSHOT RESTORE, which resolves
+                // every card on the board and refuses to restore a partial one: a single Emeritus
+                // in the library threw away the player's whole in-progress game on reconnect (five
+                // discarded games in the 2026-08-07 restart window).
+                //
+                // nameMissLoader re-enters StaticData.attemptToLoadCard -> loadCard, which is
+                // holds LOAD_LOCK, which this thread already owns, so it is reentrant-safe from here. It must load
+                // a DIFFERENT card than the one we are loading: the already-loaded short-circuit
+                // above cannot stop a self-reference, because allCardsByName is not populated for
+                // this card until addFromSetByName runs BELOW, so a script naming itself as its own
+                // placeholder face would recurse through the reentrant monitor to StackOverflowError
+                // on the game thread. Custom card scripts make malformed placeholder data reachable
+                // without an upstream change, so this is an explicit guard, not a comment.
+                //
+                // The face name is read off the exception message because CardRules keeps its
+                // placeholder map private. If upstream ever rewords that message the heal simply
+                // stops matching and we are back to today's behavior — it fails closed, never
+                // wrong — and LazyPlaceholderFaceResolveTest is what catches it at the next bump.
+                final String missingFace = nameMissLoader == null
+                        ? null : placeholderFaceNameFromMessage(e.getMessage());
+                if (missingFace == null || missingFace.equalsIgnoreCase(cardName)) {
+                    e.printStackTrace();
+                    return;
+                }
+                nameMissLoader.accept(missingFace);
+                try {
+                    cr.supplyPlaceholderFaces(facesByName);
+                } catch (NoSuchElementException stillMissing) {
+                    // One retry only. Usually a second failure means the face genuinely is not
+                    // obtainable; it also covers the case where the face is a VARIANT card, which
+                    // attemptToLoadCard registers in variantCards, leaving this DB's facesByName
+                    // still missing it. Either way there is nothing further to try, and giving up
+                    // here is exactly the pre-heal behavior.
+                    stillMissing.printStackTrace();
+                    return;
+                }
             }
         }
         if (rulesByPrimaryName.putIfAbsent(cr.getName(), cr) == null
@@ -557,6 +745,20 @@ public final class CardDb implements ICardDatabase, IDeckGenPool {
 
         if (reIndexNecessary) {
             reIndex(cr);
+        }
+
+        // moxgate patch 0005: register the loaded card's FACES. facesByName is filled only
+        // by the eager boot scan above, so under lazy loading it stays empty forever and
+        // every by-name face lookup misses for a card that IS loaded — getFaceByName
+        // returned null for a just-resolved Lightning Bolt. Eight engine call sites read
+        // that map and most dereference the result without a null check
+        // (ChooseCardNameEffect's ChooseFromList, MakeCardEffect, Card's
+        // DescriptionFromChosenName, PlayerControllerHuman.chooseSingleCardFace), so a
+        // lazy miss is an NPE on the game thread, not a degraded lookup. Idempotent, and
+        // a no-op on the eager host: the same faces are already registered under the same
+        // keys there, so this re-puts identical values.
+        for (ICardFace face : cr.getAllFaces()) {
+            addFaceToDbNames(face, cr);
         }
     }
 
@@ -930,8 +1132,29 @@ public final class CardDb implements ICardDatabase, IDeckGenPool {
         return data != null && data.lazyLoadCard(cardName, setCode);
     }
 
+    // moxgate patch 0005: LOCKED on LOAD_LOCK — the third nameMissLoader site, so the third place an
+    // ordinary read MUTATES the shared DB. br-20260801-carddb-race-drops-deck-cards.
     public CardRules getRulesOrElseUnsupported(String cardName) {
+        synchronized (LOAD_LOCK) {
+            return getRulesOrElseUnsupportedLocked(cardName);
+        }
+    }
+
+    private CardRules getRulesOrElseUnsupportedLocked(String cardName) {
         CardRules rules = getRules(cardName, false);
+        // moxgate patch 0005: this is the last stop before a card is declared UNSUPPORTED, and
+        // the placeholder that follows has a face array of { face, null, ... } — so callers that
+        // read getOtherPart() dereference null rather than degrade. CardFactory:321 is one, and
+        // it is the ONLY unguarded readCardFace call site in the engine: it resolves a meld
+        // card's PARTNER here while building the deck, so one half of a meld pair whose partner
+        // is in no deck killed the game at turn 0 on a lazily-populated DB. Load once on demand
+        // and retry, exactly as getUniqueByName and getFaceByName already do. The loader is wired
+        // on the eager host too, but a miss there means the card genuinely does not exist: this
+        // costs one fruitless lookup and hands back the same placeholder it always did.
+        if (rules == null && nameMissLoader != null) {
+            nameMissLoader.accept(cardName);
+            rules = getRules(cardName, false);
+        }
         if (rules == null)
             return CardRules.getUnsupportedCardNamed(cardName);
         return rules;
@@ -1316,7 +1539,71 @@ public final class CardDb implements ICardDatabase, IDeckGenPool {
 
     public String getNormalizedName(final String cardName) {
         // normalize Names first
-        return normalizedNames.getOrDefault(cardName, cardName);
+        final String hit = normalizedNames.get(cardName);
+        if (hit != null) {
+            return hit;
+        }
+        // moxgate 0005: a pasted name spells its punctuation typographically (curly apostrophe, en dash, NBSP, ...).
+        // No card name contains those characters, so folding can only turn a miss into the card meant.
+        final String folded = foldName(cardName);
+        return folded == cardName ? cardName : normalizedNames.getOrDefault(folded, folded);
+    }
+
+    /**
+     * moxgate 0005: {@code name} with the typographic punctuation a copy-paste swaps in folded back to the ASCII
+     * card names use: curly / modifier / fullwidth apostrophes and the backtick to {@code '}, curly double quotes to
+     * {@code "}, the dash family to {@code -}, U+A789 (Scryfall's spelling of Ratonhnhake:ton) to {@code :}, and the
+     * spaces a paste drags along (NBSP, figure, thin, narrow NBSP, ZWNBSP) to a plain space. Narrow on purpose:
+     * across the pinned cardsfolder's 34,532 Name: lines none of these characters occurs, so a fold can never
+     * rename one real card into another. Returns the SAME instance when there is nothing to fold (and null for
+     * null), so the common path allocates nothing. Accents are not folded here: {@link #getNormalizedName}
+     * already maps an accent-stripped spelling to the real one once the card is loaded, and the lazy reader's
+     * name index is accent-insensitive.
+     */
+    public static String foldName(final String name) {
+        if (name == null) {
+            return null;
+        }
+        StringBuilder sb = null;
+        for (int i = 0; i < name.length(); i++) {
+            final char c = name.charAt(i);
+            final char f = foldNameChar(c);
+            if (f != c && sb == null) {
+                sb = new StringBuilder(name.length()).append(name, 0, i);
+            }
+            if (sb != null) {
+                sb.append(f);
+            }
+        }
+        return sb == null ? name : sb.toString();
+    }
+
+    // Case labels are unicode escapes on purpose: a literal NBSP or curly quote is invisible/near-invisible and
+    // would depend on this file's exact bytes surviving every editor and autocrlf filter.
+    private static char foldNameChar(final char c) {
+        if (c == '\u0060') { // backtick: the one ASCII character folded (zero Name: lines contain one)
+            return '\'';
+        }
+        if (c < 0x80) {
+            return c;
+        }
+        switch (c) {
+            case '\u2018': case '\u2019': case '\u201A': case '\u201B':
+            case '\u02BC': case '\u2032': case '\u00B4': case '\uFF07':
+                return '\'';
+            case '\u201C': case '\u201D': case '\u201E': case '\u201F':
+            case '\u2033': case '\uFF02':
+                return '"';
+            case '\u2010': case '\u2011': case '\u2012': case '\u2013':
+            case '\u2014': case '\u2015': case '\u2212': case '\uFF0D':
+                return '-';
+            case '\uA789':
+                return ':';
+            case '\u00A0': case '\u2007': case '\u2009': case '\u202F': case '\uFEFF':
+                return ' ';
+            default:
+                return c;
+        }
     }
 
     /**
@@ -1412,10 +1699,32 @@ public final class CardDb implements ICardDatabase, IDeckGenPool {
     }
 
     @Override
+    // moxgate patch 0005: LOCKED on LOAD_LOCK (br-20260801-carddb-race-drops-deck-cards). Two reasons,
+    // and the second is the one that is easy to miss:
+    //   1. It READS uniqueCardsByFlavorName/uniqueCardsByRules, both of which loadCard's reIndex()
+    //      CLEARS and refills. An unsynchronized read can land in that window and see an empty or
+    //      half-rebuilt map — resolving a real card to null.
+    //   2. It MUTATES. nameMissLoader re-enters StaticData.attemptToLoadCard -> loadCard, so this
+    //      innocuous-looking getter is a writer whenever it misses. That is why locking only our
+    //      own call sites in DeckFactory/CardDbLookup could never have been sufficient: the engine
+    //      reaches this mutation from ordinary by-name lookups during a game, on the game thread.
+    // Re-entrant on the same monitor (LOAD_LOCK), so the nested loadCard below is free.
     public PaperCard getUniqueByName(String cardName) {
+        synchronized (LOAD_LOCK) {
+            return getUniqueByNameLocked(cardName);
+        }
+    }
+
+    private PaperCard getUniqueByNameLocked(String cardName) {
         if (uniqueCardsByFlavorName.containsKey(cardName))
             return uniqueCardsByFlavorName.get(cardName);
         CardRules rules = getRules(cardName, true);
+        // moxgate patch 0008: a lazy DB misses cards no deck referenced — load on
+        // demand once, then retry (mirrors StaticData.getOrLoadCommonCard).
+        if (rules == null && nameMissLoader != null) {
+            nameMissLoader.accept(cardName);
+            rules = getRules(cardName, true);
+        }
         if(rules == null)
             return null;
         return uniqueCardsByRules.get(rules);
@@ -1429,6 +1738,15 @@ public final class CardDb implements ICardDatabase, IDeckGenPool {
         return uniqueCardsByRules.get(rules);
     }
 
+    // moxgate patch 0005: this patch's intent here (heal a by-name face-lookup miss under the lazy
+    // card DB) is now upstream's own job — getFaceByName retries through
+    // lazyLoad()/StaticData.lazyLoadCard, which is guarded by StaticData's own lazyLoadLock +
+    // reentrancy depth + a missingLazyCards negative cache. That is strictly more robust than this
+    // patch's original nameMissLoader Consumer (no negative cache, so a permanently-missing name
+    // paid a fresh load attempt on every call). `synchronized` is not needed either: facesByName is
+    // a ConcurrentSkipListMap (see the field-declarations conflict above) and the mutating path
+    // (loadCard) still takes LOAD_LOCK. Nothing of this patch's intent is missing
+    // here — kept verbatim from upstream (br-20260801-carddb-race-drops-deck-cards absorbed).
     @Override
     public ICardFace getFaceByName(String faceName) {
         ICardFace face = facesByName.get(getNormalizedName(faceName));

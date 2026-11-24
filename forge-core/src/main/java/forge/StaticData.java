@@ -44,7 +44,8 @@ public class StaticData {
     private final Map<String, CardRules> variantRules = new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER);
     private final Set<String> placeholderFacesInProgress = new HashSet<>();
     private final Set<String> missingLazyCards = new HashSet<>();
-    private final Object lazyLoadLock = new Object();
+    // moxgate patch 0005: share CardDb's monitor so the load path has ONE lock (br-20260930-carddb-lazyload-lock-inversion).
+    private final Object lazyLoadLock = CardDb.LOAD_LOCK;
     private int lazyLoadDepth = 0;
     private volatile boolean allCardsLoaded = false;
 
@@ -139,6 +140,13 @@ public class StaticData {
             //must initialize after establish field values for the sake of card image logic
             commonCards.initialize(false, false, enableUnknownCards);
             variantCards.initialize(false, false, enableUnknownCards);
+
+            // moxgate patch 0008: heal runtime BY-NAME misses under lazy loading —
+            // engine effects (CopyPermanent DefinedName$, Clone, Play, MakeCard)
+            // resolve cards by name outside any deck, which a lazily-populated DB
+            // has never seen. No-op on the eager host: the loader only fires on a
+            // miss, and a miss there means the card genuinely does not exist.
+            commonCards.setNameMissLoader(this::attemptToLoadCard);
         }
 
         if (this.tokenReader != null) {
@@ -391,6 +399,10 @@ public class StaticData {
     }
 
     private void attemptToLoadCardInner(String cardName, String setCode) {
+        // moxgate 0005: the reader maps a name to a script by [a-z0-9] only, so a smart quote / en dash / NBSP in a
+        // pasted name (U+2019 reads as a word break) would never find "Aquitect's Will"; fold it first, exactly as
+        // CardDb.getNormalizedName does for the lookup that follows.
+        cardName = CardDb.foldName(cardName);
         CardRules rules = commonCards.getRules(cardName, true);
         if (rules == null) {
             rules = variantCards.getRules(cardName, true);
