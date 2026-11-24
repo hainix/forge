@@ -1,6 +1,7 @@
 package forge.game.ability.effects;
 
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -18,6 +19,7 @@ import forge.GameCommand;
 import forge.game.Game;
 import forge.game.GameEntity;
 import forge.game.GameEntityCounterTable;
+import forge.game.TokenLimit;
 import forge.game.ability.AbilityKey;
 import forge.game.ability.AbilityUtils;
 import forge.game.ability.SpellAbilityEffect;
@@ -108,6 +110,11 @@ public abstract class TokenEffectBase extends SpellAbilityEffect {
         moveParams.put(AbilityKey.LastStateBattlefield, game.copyLastStateBattlefield());
         moveParams.put(AbilityKey.LastStateGraveyard, game.copyLastStateGraveyard());
 
+        // moxgate patch 0070: per-controller room under the token cap, measured once per resolution
+        // and spent as tokens actually enter. Amounts are final here (replacement effects settled).
+        final Map<Player, Integer> tokenRoom = new HashMap<>();
+        Map<Player, Map<String, Integer>> tokenSkipped = null;
+
         for (final Table.Cell<Player, Card, Integer> c : tokenTable.cellSet()) {
             Card prototype = c.getColumnKey();
             Player creator = c.getRowKey();
@@ -115,6 +122,12 @@ public abstract class TokenEffectBase extends SpellAbilityEffect {
             int cellAmount = c.getValue();
 
             for (int i = 0; i < cellAmount; i++) {
+                // moxgate patch 0070: at the cap the rest of this cell is simply not created. The
+                // break also bounds the loop, so an absurd amount costs nothing past the cap.
+                if (TokenLimit.roomLeft(tokenRoom, controller) <= 0) {
+                    tokenSkipped = TokenLimit.noteSkipped(tokenSkipped, controller, prototype.getName(), cellAmount - i);
+                    break;
+                }
                 Card tok = new CardCopyService(prototype).copyCard(true);
                 // disconnect from prototype
                 tok.getStates().forEach(cs -> tok.getState(cs).resetOriginalHost(prototype));
@@ -168,6 +181,9 @@ public abstract class TokenEffectBase extends SpellAbilityEffect {
                     continue;
                 }
                 triggerList.put(ZoneType.None, moved.getZone().getZoneType(), moved);
+                if (moved.getZone().getZoneType() == ZoneType.Battlefield) {
+                    TokenLimit.consume(tokenRoom, controller); // moxgate patch 0070
+                }
 
                 triggerList.addToken(lki, creator.getNumTokenCreatedThisTurn() == 0);
                 creator.addTokensCreatedThisTurn(lki);
@@ -219,6 +235,8 @@ public abstract class TokenEffectBase extends SpellAbilityEffect {
             }
         }
 
+        TokenLimit.logSkipped(game, tokenSkipped); // moxgate patch 0070
+
         if (sa.hasParam("AtEOT")) {
             registerDelayedTrigger(sa, sa.getParam("AtEOT"), allTokens);
         }
@@ -240,21 +258,25 @@ public abstract class TokenEffectBase extends SpellAbilityEffect {
 
             // double freeze tracker, so it doesn't update view
             game.getTracker().freeze();
-            CardCollection preList = new CardCollection(lki);
-            game.getAction().checkStaticAbilities(false, Sets.newHashSet(lki), preList);
+            boolean canAttach;
+            try { // moxgate 0070: exception-safe freeze bracket (a leaked freeze blanks every new card view)
+                CardCollection preList = new CardCollection(lki);
+                game.getAction().checkStaticAbilities(false, Sets.newHashSet(lki), preList);
 
-            boolean canAttach = lki.isAttachment();
+                canAttach = lki.isAttachment();
 
-            if (canAttach && !aTo.canBeAttached(lki, sa)) {
-                canAttach = false;
+                if (canAttach && !aTo.canBeAttached(lki, sa)) {
+                    canAttach = false;
+                }
+
+                // reset static abilities
+                game.getAction().checkStaticAbilities(false);
+                // clear delayed changes, this check should not have updated the view
+                game.getTracker().clearDelayed();
+            } finally {
+                // need to unfreeze tracker
+                game.getTracker().unfreeze();
             }
-
-            // reset static abilities
-            game.getAction().checkStaticAbilities(false);
-            // clear delayed changes, this check should not have updated the view
-            game.getTracker().clearDelayed();
-            // need to unfreeze tracker
-            game.getTracker().unfreeze();
 
             if (!canAttach) {
                 // Token can't attach to it
