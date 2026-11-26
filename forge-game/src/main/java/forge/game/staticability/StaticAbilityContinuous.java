@@ -210,6 +210,11 @@ public final class StaticAbilityContinuous {
                         if (!hostCard.getController().getCommanders().isEmpty()) {
                             if (input.contains("NotCommanderColorID")) {
                                 for (MagicColor.Color color : hostCard.getController().getCommanderColorID().inverse()) {
+                                    // moxgate 0042: a five-colour identity inverts to ColorSet.C, which iterates as
+                                    // COLORLESS, not as no colours; skip it or "protection from colorless" is granted.
+                                    if (color == MagicColor.Color.COLORLESS) {
+                                        continue;
+                                    }
                                     newKeywords.add(input.replace("NotCommanderColorID", color.getName()));
                                 }
                                 return true;
@@ -939,9 +944,17 @@ public final class StaticAbilityContinuous {
                     }
                 }
 
-                PlayerCollection mayPlayPlayers = params.containsKey("MayPlayPlayer") ?
+                // moxgate 0042: getDefinedPlayers can come back empty -- e.g. a "Defined$ Remembered"
+                // player whose remembered link did not survive a snapshot restore (GameStateDto
+                // .EffectDto only carries rememberedCardIds, not remembered PLAYERS). Upstream's PlayerCollection grant no longer
+                // indexes into it (the IndexOutOfBoundsException this patch fixed is gone), but an empty grant would
+                // silently refuse the play permission. Fall back to the affected card's controller, matching what this
+                // same param already does when MayPlayPlayer is absent entirely.
+                final PlayerCollection definedMayPlayPlayers = params.containsKey("MayPlayPlayer") ?
                     AbilityUtils.getDefinedPlayers(affectedCard, params.get("MayPlayPlayer"), stAb) :
                     new PlayerCollection(controller);
+                final PlayerCollection mayPlayPlayers = definedMayPlayPlayers.isEmpty() ?
+                    new PlayerCollection(controller) : definedMayPlayPlayers;
                 affectedCard.setMayPlay(mayPlayPlayers, mayPlayWithoutManaCost,
                         mayPlayAltCost != null ? new Cost(mayPlayAltCost, false, affectedCard.equals(hostCard)) : null, mayPlayWithFlash,
                         mayPlayGrantZonePermissions, stAb);
