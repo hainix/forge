@@ -125,7 +125,19 @@ public class TriggerChangesZone extends Trigger {
             } else if ("Battlefield".equals(runParams.get(AbilityKey.Destination))) {
                 List<Card> etbLKI = moved.getController().getZone(ZoneType.Battlefield).getCardsAddedThisTurn(null);
                 etbLKI.sort(CardPredicates.compareByGameTimestamp());
-                moved = etbLKI.get(etbLKI.lastIndexOf(moved));
+                // moxgate: getController() is read HERE, not at the time of the move, so the
+                // battlefield we just asked need not be the one this card entered -- an LKI copy,
+                // a permanent that has since changed controller or left play, and a waiting
+                // trigger collected after the cleanup-step reset all reach this line with the
+                // card absent. lastIndexOf then returns -1 and get(-1) throws
+                // IndexOutOfBoundsException out of the game thread. CardProperty's copy of this
+                // exact lookup already guards idx == -1; do the same and keep the card object we
+                // already have, which is what the rest of performTest reads anyway when this
+                // refinement is unavailable.
+                final int etbIdx = etbLKI.lastIndexOf(moved);
+                if (etbIdx >= 0) {
+                    moved = etbLKI.get(etbIdx);
+                }
             }
 
             if (!matchesValidParam("ValidCard", moved)) {

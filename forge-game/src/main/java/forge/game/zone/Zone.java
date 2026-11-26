@@ -53,6 +53,9 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
     protected final transient ListMultimap<ZoneType, Card> cardsAddedThisTurn = MultimapBuilder.enumKeys(ZoneType.class).arrayListValues().build();
     protected final transient ListMultimap<ZoneType, Card> cardsAddedLastTurn = MultimapBuilder.enumKeys(ZoneType.class).arrayListValues().build();
     protected final transient Map<Card, ZoneType> enteredFromThisTurn = Maps.newHashMap();
+    // moxgate 0055: one entry per move stays (every count and "entered this turn" read is exact), but the copies behind them
+    // are budgeted per card per turn (forge.game.TurnHistory): a blink loop made one LKI copy per move, 2026-11-26 r1.
+    protected final transient forge.game.TurnHistory<Card> addedHistory = new forge.game.TurnHistory<>();
 
     // might support different order via preference later
     private static final Comparator<Card> COMPARATOR = Comparator.comparingInt((Card c) -> c.getCMC())
@@ -80,9 +83,26 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
         return new ZoneView(PlayerView.get(getPlayer()), zoneType);
     }
 
+    /**
+     * moxgate 0055 (perf, epoch; class GameEpoch in 0114): the epoch for a mutation of THIS zone. The throwaway zones built for
+     * last-known-information copies are plain {@code Zone}s that are neither a player zone nor the game's stack: mutating them is no
+     * game mutation.
+     */
+    private forge.game.GameEpoch liveEpoch() {
+        return this instanceof PlayerZone || this == game.getStackZone() ? forge.game.GameEpoch.of(game) : forge.game.GameEpoch.of(null);
+    }
+
     public final void reorder(final Card c, final int index) {
+        // moxgate 0055 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = liveEpoch();
+        epoch_.enter();
+        try {
         cardList.remove(c);
         cardList.add(index, c);
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final void add(final Card c) {
@@ -95,6 +115,10 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
         add(c, index, latestState, false);
     }
     public void add(final Card c, Integer index, final Card latestState, final boolean rollback) {
+        // moxgate 0055 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = liveEpoch();
+        epoch_.enter();
+        try {
         if (index != null && cardList.isEmpty() && index > 0) {
             // something went wrong, most likely the method fired when the game was in an unexpected state
             // (e.g. conceding during the mana payment prompt)
@@ -122,8 +146,10 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
                     c.setTurnInController(getPlayer());
                     c.setTurnInZone(game.getPhaseHandler().getTurn());
                     if (latestState != null) {
-                        cardsAddedThisTurn.put(zt, latestState);
-                        enteredFromThisTurn.put(latestState, zt);
+                        // moxgate 0055: the copy for this move is shared past the per-card budget
+                        final Card kept = addedHistory.keep(forge.game.TurnHistory.key(latestState.getId(), zt.ordinal()), latestState);
+                        cardsAddedThisTurn.put(zt, kept);
+                        enteredFromThisTurn.put(kept, zt);
                     }
                 }
             }
@@ -149,7 +175,11 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
         onChanged();
 
         game.fireEvent(new GameEventZone(zoneType, getPlayer(), EventValueChangeType.Added, c));
-   }
+   
+        } finally {
+            epoch_.exit();
+        }
+    }
 
     public final boolean contains(final Card c) {
         return cardList.contains(c);
@@ -160,13 +190,25 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
     }
 
     public void remove(final Card c) {
+        // moxgate 0055 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = liveEpoch();
+        epoch_.enter();
+        try {
         if (cardList.remove(c)) {
             onChanged();
             game.fireEvent(new GameEventZone(zoneType, getPlayer(), EventValueChangeType.Removed, c));
         }
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final void setCards(final Iterable<Card> cards) {
+        // moxgate 0055 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = liveEpoch();
+        epoch_.enter();
+        try {
         cardList.clear();
         for (Card c : cards) {
             c.setZone(this);
@@ -174,15 +216,27 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
         }
         onChanged();
         game.fireEvent(new GameEventZone(zoneType, getPlayer(), EventValueChangeType.ComplexUpdate, null));
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final void removeAllCards(boolean forcedWithoutEvents) {
+        // moxgate 0055 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = liveEpoch();
+        epoch_.enter();
+        try {
         if (forcedWithoutEvents) {
             cardList.clear();
         } else {
             for (Card c : cardList) {
                 remove(c);
             }
+        }
+    
+        } finally {
+            epoch_.exit();
         }
     }
 
@@ -226,6 +280,38 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
         return getCardsAdded(cardsAddedLastTurn, origin);
     }
 
+    /** moxgate patch 0055: the raw origin -> entered-card table for this turn (read-only, live), for snapshotting. */
+    public final ListMultimap<ZoneType, Card> getCardsAddedThisTurnByOrigin() {
+        return com.google.common.collect.Multimaps.unmodifiableListMultimap(cardsAddedThisTurn);
+    }
+
+    /** moxgate patch 0055: the same table for the previous turn (read-only, live). */
+    public final ListMultimap<ZoneType, Card> getCardsAddedLastTurnByOrigin() {
+        return com.google.common.collect.Multimaps.unmodifiableListMultimap(cardsAddedLastTurn);
+    }
+
+    /**
+     * moxgate patch 0055: records that {@code lki} (a last-known-information copy) entered this zone from
+     * {@code origin} this turn: the two writes {@link #saveLKI} makes, with none of its zone lookup. For restoring
+     * a snapshot; nothing fires.
+     */
+    public final void restoreCardAddedThisTurn(final ZoneType origin, final Card lki) {
+        // moxgate 0055: budgeted like Zone.add (saveLKI, the battlefield's own entry, comes through here)
+        final Card kept = addedHistory.keep(forge.game.TurnHistory.key(lki.getId(), origin.ordinal()), lki);
+        cardsAddedThisTurn.put(origin, kept);
+        enteredFromThisTurn.put(kept, origin);
+    }
+
+    /** moxgate patch 0055: forgets last turn's entries before a snapshot restore refills them. */
+    public final void clearCardsAddedLastTurn() {
+        cardsAddedLastTurn.clear();
+    }
+
+    /** moxgate patch 0055: records that {@code lki} entered this zone from {@code origin} LAST turn (snapshot restore). */
+    public final void restoreCardAddedLastTurn(final ZoneType origin, final Card lki) {
+        cardsAddedLastTurn.put(origin, lki);
+    }
+
     public final boolean isCardAddedThisTurn(final Card card, final ZoneType origin) {
         if (cardsAddedThisTurn.containsEntry(origin, card)) {
             return origin.equals(enteredFromThisTurn.get(card));
@@ -239,7 +325,13 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
         }
 
         if (cardsAdded.isEmpty()) {
-            return List.of();
+            // moxgate: this branch used to hand back List.of(), an IMMUTABLE list, while the two
+            // branches around it return a mutable ArrayList. Callers sort the result in place
+            // (TriggerChangesZone.performTest, CardProperty's ExiledWithSourceLKI), so a zone that
+            // recorded nothing this turn threw UnsupportedOperationException out of the game
+            // thread on what should have been a no-op sort of an empty list. Keep the empty case
+            // the same kind of list as every other return from this method.
+            return Lists.newArrayList();
         }
 
         // all cards if key == null
@@ -251,6 +343,7 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
         cardsAddedLastTurn.putAll(cardsAddedThisTurn);
         cardsAddedThisTurn.clear();
         enteredFromThisTurn.clear();
+        addedHistory.clear();   // moxgate 0055: a new turn copies afresh
     }
 
     @Override
@@ -259,8 +352,16 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
     }
 
     public void shuffle() {
+        // moxgate 0055 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = liveEpoch();
+        epoch_.enter();
+        try {
         Collections.shuffle(cardList, MyRandom.getRandom());
         onChanged();
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     @Override
@@ -283,8 +384,7 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
             return;
         }
         Card lki = CardCopyService.getLKICopy(c);
-        cardsAddedThisTurn.put(zt, lki);
-        enteredFromThisTurn.put(lki, zt);
+        restoreCardAddedThisTurn(zt, lki);
     }
 
     public void updateLKI(Card c) {
@@ -295,7 +395,9 @@ public class Zone implements java.io.Serializable, Iterable<Card> {
         final List<Card> added = cardsAddedThisTurn.get(zt);
         final int idx = added.lastIndexOf(c);
         if (idx >= 0) {
-            added.set(idx, CardCopyService.getLKICopy(c));
+            // moxgate 0055: a refresh makes a new copy only while the card is under its budget (it never grows the copies)
+            added.set(idx, addedHistory.refresh(forge.game.TurnHistory.key(c.getId(), zt.ordinal()), added.get(idx),
+                    () -> CardCopyService.getLKICopy(c)));
         }
     }
 }
