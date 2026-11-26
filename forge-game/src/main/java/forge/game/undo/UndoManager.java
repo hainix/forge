@@ -46,6 +46,10 @@ public final class UndoManager {
      * with undo history; the oldest steps are dropped first.
      */
     private static final long MAX_RETAINED_BYTES = Math.min(1L << 30, Runtime.getRuntime().maxMemory() / 7);
+    // moxgate 0114: the host (forge-host) owns the mode of each game it runs. One JVM serves many games, so the desktop's
+    // global prefs (undoModeFromPrefs) cannot decide for all of them.
+    /** True once the host pinned the mode: {@link #setMode} (the per-prompt prefs read) then changes nothing. */
+    private volatile boolean hostPinned;
 
     private static final long MIN_INCREMENTAL_ESTIMATE = 256L << 10;
     private static final long MIN_HEAP_RESERVE = 512L << 10;
@@ -143,8 +147,22 @@ public final class UndoManager {
 
     public synchronized Mode mode() { return mode; }
 
+    /**
+     * moxgate 0114: the host decides this game's mode and the per-prompt {@link #setMode} (upstream's prefs read) stops
+     * mattering. Safe from any thread and at any time; a mode change drops the history exactly like {@link #setMode}.
+     */
+    public synchronized void setHostMode(Mode m) {
+        hostPinned = true;
+        applyMode(m);
+    }
+
     /** Game thread; safe to call every prompt. Turning undo off drops the history. */
     public synchronized void setMode(Mode m) {
+        if (hostPinned) { return; }
+        applyMode(m);
+    }
+
+    private void applyMode(Mode m) {
         if (m == mode) { return; }
         mode = m;
         stack.clear();

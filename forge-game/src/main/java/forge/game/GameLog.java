@@ -33,7 +33,22 @@ import java.util.Set;
 public class GameLog extends Observable implements Serializable {
     private static final long serialVersionUID = 6465283802022948827L;
 
+    /**
+     * moxgate 0114: rows one game's log keeps. The log used to keep every row of a game for good, and each row's
+     * {@link EventFacts} holds the typed GameEvent (with its views): a loop run writes a row per pass (2026-11-26 r1, a game
+     * held 515,440 Card objects). Past this many rows the OLDEST are dropped. Every index this class hands out or takes
+     * ({@link #size()}, {@link #entriesSince(int)}, {@link #truncateTo(int)}) stays ABSOLUTE (rows ever written, counted from
+     * the first), so a reader's cursor, or an undo mark, taken before rows were dropped still means the same row;
+     * {@link #firstIndex()} is the absolute index of the oldest row still kept.
+     */
+    public static final int MAX_ROWS = 5000;
+
+    /** The kept rows: chronological while under {@link #MAX_ROWS}, then a ring whose oldest row is at {@link #head}. */
     private final List<GameLogEntry> log = new ArrayList<>();
+    /** Index into {@link #log} of the oldest kept row (0 until the ring is full). */
+    private int head;
+    /** Rows dropped off the front so far: the absolute index of the oldest kept row. */
+    private int dropped;
 
     private final transient GameLogFormatter formatter = new GameLogFormatter(this);
     private long matchStartMillis = -1;
@@ -65,34 +80,94 @@ public class GameLog extends Observable implements Serializable {
 
     void add(GameLogEntry entry) {
         synchronized (log) {
-            log.add(entry);
+            if (log.size() < MAX_ROWS) {
+                log.add(entry);
+            } else {
+                log.set(head, entry);   // the ring is full: the new row takes the oldest row's place
+                head = (head + 1) % MAX_ROWS;
+                dropped++;
+            }
         }
         this.setChanged();
         this.notifyObservers();
     }
 
+    /** The kept row at chronological position {@code i} (0 = oldest kept). Caller holds the lock. */
+    private GameLogEntry kept(final int i) {
+        return log.get((head + i) % log.size());
+    }
+
     private List<GameLogEntry> snapshot() {
         synchronized (log) {
-            return new ArrayList<>(log);
+            final int n = log.size();
+            final List<GameLogEntry> out = new ArrayList<>(n);
+            for (int i = 0; i < n; i++) {
+                out.add(kept(i));
+            }
+            return out;
         }
     }
 
+    /** Rows ever written (absolute, includes the ones dropped past {@link #MAX_ROWS}): the next row's absolute index. */
     public int size() {
+        synchronized (log) {
+            return dropped + log.size();
+        }
+    }
+
+    /** Rows currently kept (at most {@link #MAX_ROWS}). */
+    public int retainedSize() {
         synchronized (log) {
             return log.size();
         }
     }
 
-    /** Undo support: drops every entry added after the log had {@code size} entries. */
+    /** The absolute index of the oldest row still kept (0 until a row has been dropped). */
+    public int firstIndex() {
+        synchronized (log) {
+            return dropped;
+        }
+    }
+
+    /**
+     * Undo support: drops every entry added after the log had {@code size} entries (an absolute count, as {@link #size()}
+     * returned it). A mark older than the oldest kept row empties the kept rows: the dropped ones cannot come back.
+     */
     public void truncateTo(final int size) {
         synchronized (log) {
-            if (size < 0 || size >= log.size()) {
+            if (size < 0 || size >= dropped + log.size()) {
                 return;
             }
-            log.subList(size, log.size()).clear();
+            final int keep = Math.max(0, size - dropped);
+            final List<GameLogEntry> rows = new ArrayList<>(keep);
+            for (int i = 0; i < keep; i++) {
+                rows.add(kept(i));
+            }
+            log.clear();
+            log.addAll(rows);
+            head = 0;
         }
         this.setChanged();
         this.notifyObservers();
+    }
+
+    /**
+     * moxgate 0114 (perf): the entries at raw index {@code rawIndex} and after, CHRONOLOGICAL (oldest first), as a copy. O(returned)
+     * where {@link #getAllEntries} / {@link #getLogEntriesForTypes} are O(whole log) per call. {@code rawIndex} is ABSOLUTE (see
+     * {@link #MAX_ROWS}); an index at or past the end returns an empty list, one before the oldest kept row (or negative)
+     * reads from the oldest kept row.
+     */
+    public List<GameLogEntry> entriesSince(final int rawIndex) {
+        // moxgate 0114: under the log lock, like upstream 2.0.16's snapshot()/size()/truncateTo (undo can shrink the log)
+        synchronized (log) {
+            final int n = log.size();
+            final int from = Math.max(0, rawIndex - dropped);
+            final List<GameLogEntry> result = new ArrayList<>(Math.max(0, n - from));
+            for (int i = from; i < n; i++) {
+                result.add(kept(i));
+            }
+            return result;
+        }
     }
 
     /** All entries in chronological (insertion) order — note {@link #getLogEntries} returns newest-first. */
