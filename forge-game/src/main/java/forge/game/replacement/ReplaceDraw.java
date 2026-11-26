@@ -64,7 +64,9 @@ public class ReplaceDraw extends ReplacementEffect {
         }
 
         if (hasParam("FirstExtraCardDrawnThisTurn")) {
-            if ((int) runParams.get(AbilityKey.ExtraDraws) != (ownDraw ? 1 : 0)) {
+            // moxgate 0142: Player.doDraw already takes the draw step's first card out of ExtraDraws, so the
+            // first extra draw is the one at 0 everywhere; only that step card itself is exempt.
+            if ((int) runParams.get(AbilityKey.ExtraDraws) != 0 || (ownDraw && p.numDrawnThisDrawStep() == 0)) {
                 return false;
             }
         }
