@@ -258,6 +258,13 @@ public class SpellAbilityProperty {
             // spell was on the stack
             if (sa.getHostCard().isInZone(ZoneType.Stack)) {
                 y = sa.getHostCard().getCMC();
+            } else if (sa.isSpell() && sa.isCastFaceDown()) {
+                // moxgate 0143: a face-down spell has mana value 0 (CR 708.4)
+                y = 0;
+            } else if (sa.isSpell() && sa.getCardState() != null && !sa.hasParam("Prototype")) {
+                // moxgate 0143: a spell's mana value is its face's mana cost, not the (alternative) cost paid;
+                // a prototype's is the prototype cost (CR 718.3b), which is the pay-cost read
+                y = sa.getCardState().getManaCost().getCMC();
             } else {
                 y = sa.getPayCosts().getTotalMana().getCMC();
             }
