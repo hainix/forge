@@ -34,7 +34,10 @@ public class InvestigateEffect extends TokenEffectBase {
         final Card card = sa.getHostCard();
         final Game game = card.getGame();
 
-        final int amount = AbilityUtils.calculateAmount(card, sa.getParamOrDefault("Num", "1"), sa);
+        // moxgate 0141: one effect investigates at most EngineLimits.REPEATS_PER_EFFECT times; the row is written only
+        // where a player really investigates (not for no player, a player out of the game or a declined Optional)
+        final int requested = AbilityUtils.calculateAmount(card, sa.getParamOrDefault("Num", "1"), sa);
+        final int amount = forge.game.EngineLimits.repeats(requested);
 
         // Investigate in Sequence
         for (int i = 0; i < amount; i++) {
@@ -50,6 +53,7 @@ public class InvestigateEffect extends TokenEffectBase {
                     continue;
                 }
 
+                forge.game.EngineLimits.repeats(game, requested); // moxgate 0141: the row, once a pass really investigates
                 makeTokenTable(makeTokenTableInternal(p, "c_a_clue_draw", 1, sa), false, triggerList, combatChanged, sa);
 
                 p.addInvestigatedThisTurn();

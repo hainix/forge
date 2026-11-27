@@ -34,13 +34,14 @@ public class HeistEffect extends SpellAbilityEffect {
         final Game game = player.getGame();
         final Player target = getTargetPlayers(sa).get(0);
         final CardZoneTable triggerList = new CardZoneTable();
-        final int num = AbilityUtils.calculateAmount(source, sa.getParamOrDefault("Num", "1"), sa);
+        // moxgate 0141: at most EngineLimits.REPEATS_PER_EFFECT heists per effect (each asks the player)
+        final int num = forge.game.EngineLimits.repeats(game, AbilityUtils.calculateAmount(source, sa.getParamOrDefault("Num", "1"), sa));
         CardCollection heisted = new CardCollection();
 
         for (int i = 0; i < num; i++) {
             List<Card> choices = Aggregates.random(CardLists.getNotType(target.getCardsIn(ZoneType.Library), 
                 "Land"), 3);
-            if (choices.isEmpty()) continue; //nothing to heist
+            if (choices.isEmpty()) break; //nothing to heist (moxgate 0141: the library has no more nonland cards, so every later pass is empty too)
             Card chosenCard = player.getController().chooseSingleCardForZoneChange(ZoneType.Exile,
                 List.of(ZoneType.Library), sa, new CardCollection(choices),
                 null, Localizer.getInstance().getMessage("lblChooseCardHeist"), false, 

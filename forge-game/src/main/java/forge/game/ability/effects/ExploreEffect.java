@@ -58,6 +58,10 @@ public class ExploreEffect extends SpellAbilityEffect {
         int amount = AbilityUtils.calculateAmount(host, sa.getParamOrDefault("Num", "1"), sa);
 
         CardCollectionView tgts = GameActionUtil.orderCardsByTheirOwners(game, getTargetCards(sa), ZoneType.Battlefield, sa);
+        if (!tgts.isEmpty()) {
+            // moxgate 0141: one effect explores at most EngineLimits.REPEATS_PER_EFFECT times (each is a whole game action)
+            amount = forge.game.EngineLimits.repeats(game, amount);
+        }
 
         for (final Card c : tgts) {
             final Player pl = c.getController();

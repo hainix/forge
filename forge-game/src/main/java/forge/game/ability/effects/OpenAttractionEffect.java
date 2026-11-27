@@ -38,7 +38,8 @@ public class OpenAttractionEffect extends SpellAbilityEffect {
     public void resolve(SpellAbility sa) {
         final Card source = sa.getHostCard();
         final List<Player> tgtPlayers = getDefinedPlayersOrTargeted(sa);
-        int amount = sa.hasParam("Amount") ? AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("Amount"), sa) : 1;
+        // moxgate 0141: at most EngineLimits.REPEATS_PER_EFFECT attractions opened per effect
+        int amount = forge.game.EngineLimits.repeats(sa.getHostCard().getGame(), sa.hasParam("Amount") ? AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("Amount"), sa) : 1);
 
         Map<AbilityKey, Object> moveParams = AbilityKey.newMap();
         final CardZoneTable triggerList = AbilityKey.addCardZoneTableParams(moveParams, sa);
@@ -49,7 +50,7 @@ public class OpenAttractionEffect extends SpellAbilityEffect {
             final PlayerZone attractionDeck = p.getZone(ZoneType.AttractionDeck);
             for (int i = 0; i < amount; i++) {
                 if(attractionDeck.isEmpty())
-                    continue;
+                    break; // moxgate 0141: nothing more can be opened from an empty deck
                 Card attraction = attractionDeck.get(0);
                 attraction = p.getGame().getAction().moveToPlay(attraction, sa, moveParams);
                 if (sa.hasParam("Remember")) {

@@ -18,6 +18,7 @@
 package forge.game.cost;
 
 import forge.card.mana.ManaAtom;
+import forge.game.EngineLimits;
 import forge.game.card.Card;
 import forge.game.mana.Mana;
 import forge.game.player.Player;
@@ -55,7 +56,7 @@ public class CostAddMana extends CostPart {
     public final String toString() {
         final StringBuilder sb = new StringBuilder();
         final Integer i = this.convertAmount();
-        sb.append("Add ").append(StringUtils.repeat("{" + this.getType() + "}", i));
+        sb.append("Add ").append(StringUtils.repeat("{" + this.getType() + "}", forge.game.EngineLimits.costCopies(i)) /* moxgate 0141: at most COST_PIPS_PER_SHARD of text */);
         return sb.toString();
     }
 
@@ -77,9 +78,16 @@ public class CostAddMana extends CostPart {
 
         List<Mana> manaProduced = new ArrayList<>();
         final String type = this.getType();
-        for (int n = 0; n < decision.c; n++) {
+        // moxgate 0141: one Mana object per unit, so the total is at most MANA_PER_ACTIVATION (the pool holds no more than that)
+        final int unitsWanted = decision.c <= 0 ? 0 : StringUtils.isNumeric(type)
+                ? EngineLimits.saturatingTimes(decision.c, EngineLimits.parseSaturating(type)) : decision.c;
+        if (unitsWanted > EngineLimits.MANA_PER_ACTIVATION) {
+            EngineLimits.note(EngineLimits.Kind.MANA, ai.getGame());
+        }
+        for (int n = 0; n < decision.c && manaProduced.size() < EngineLimits.MANA_PER_ACTIVATION; n++) {
             if (StringUtils.isNumeric(type)) {
-                for (int i = Integer.parseInt(type); i > 0; i--) {
+                for (int i = Math.min(EngineLimits.parseSaturating(type), EngineLimits.MANA_PER_ACTIVATION);
+                        i > 0 && manaProduced.size() < EngineLimits.MANA_PER_ACTIVATION; i--) {
                     manaProduced.add(new Mana((byte)ManaAtom.COLORLESS, source, null, ai));
                 }
             } else {

@@ -36,7 +36,8 @@ public class DraftEffect extends SpellAbilityEffect {
         final Player player = AbilityUtils.getDefinedPlayers(source, sa.getParam("Defined"), sa).get(0);
         final Game game = player.getGame();
         List<String> spellbook = Arrays.asList(sa.getParam("Spellbook").split(","));
-        final int numToDraft = AbilityUtils.calculateAmount(source, sa.getParamOrDefault("DraftNum", "1"), sa);
+        // moxgate 0141: at most EngineLimits.REPEATS_PER_EFFECT drafts per effect (each builds three whole Cards and asks the player)
+        final int numToDraft = forge.game.EngineLimits.repeats(game, AbilityUtils.calculateAmount(source, sa.getParamOrDefault("DraftNum", "1"), sa));
         Map<AbilityKey, Object> moveParams = AbilityKey.newMap();
         moveParams.put(AbilityKey.LastStateBattlefield, sa.getLastStateBattlefield());
         moveParams.put(AbilityKey.LastStateGraveyard, sa.getLastStateGraveyard());

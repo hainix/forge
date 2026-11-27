@@ -177,6 +177,11 @@ public class AbilityManaPart implements java.io.Serializable {
                 return "";
             }
         }
+        // moxgate 0141: whatever the replacements made, one activation adds at most EngineLimits.MANA_PER_ACTIVATION
+        if (forge.game.EngineLimits.manaUnits(afterReplace) > forge.game.EngineLimits.MANA_PER_ACTIVATION) {
+            forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.MANA, game); // a real tap: the row
+            afterReplace = forge.game.EngineLimits.mana(afterReplace);
+        }
 
         //clear lastProduced
         this.lastManaProduced.clear();
@@ -187,7 +192,7 @@ public class AbilityManaPart implements java.io.Serializable {
         // loop over mana produced string
         for (final String c : afterReplace.split(" ")) {
             if (StringUtils.isNumeric(c)) {
-                this.lastManaProduced.add(manaHolder.computeIfAbsent((byte) ManaAtom.COLORLESS, b -> new Mana(b, source, this, player)), Integer.parseInt(c));
+                this.lastManaProduced.add(manaHolder.computeIfAbsent((byte) ManaAtom.COLORLESS, b -> new Mana(b, source, this, player)), forge.game.EngineLimits.parseSaturating(c)); // moxgate 0141: saturating
             } else {
                 byte attemptedMana = MagicColor.fromName(c);
                 if (attemptedMana == 0) {

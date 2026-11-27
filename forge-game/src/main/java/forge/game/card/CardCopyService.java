@@ -10,7 +10,9 @@ import forge.game.GameEntity;
 import forge.game.ability.ApiType;
 import forge.game.ability.effects.DetachedCardEffect;
 import forge.game.player.Player;
+import forge.game.replacement.ReplacementEffect;
 import forge.game.spellability.SpellAbility;
+import forge.game.trigger.Trigger;
 import forge.trackable.TrackableProperty;
 import io.sentry.Breadcrumb;
 import io.sentry.Sentry;
@@ -420,7 +422,46 @@ public class CardCopyService {
 
         newCopy.getGoadMap().putAll(copyFrom.getGoadMap());
 
+        // moxgate 0141: an LKI copy is a picture of the card, not of its abilities' last payment.
+        dropPerPaymentData(newCopy);
+
         return newCopy;
+    }
+
+    /**
+     * moxgate 0141 (engine limits, retention): the abilities an LKI copy owns keep no per-payment data. Their clones used
+     * to carry {@code payingMana} (Mana objects, each holding an LKI copy of its source, whose abilities carry THEIR last
+     * payment ...) and {@code lastStateBattlefield}/{@code lastStateGraveyard} (a copy of the whole board a replacement
+     * such as Nyxbloom Ancient's was stamped with). Mana keeps an LKI copy of its source, so a loop that taps a source and
+     * pays with the mana every pass chained each pass to every earlier one and nothing could be collected: 2026-11-26 r1, a
+     * Kinnan + Basalt Monolith loop run held 515,440 Card objects (~10 GB) in one game. The cast ability keeps its payment
+     * (converge / adamant / "mana spent to cast it" read it from LKI; stock already drops its last state above), and an
+     * ability the copy shares with the live card (its host is not the copy) is never touched.
+     */
+    private static void dropPerPaymentData(final Card copy) {
+        final SpellAbility cast = copy.getCastSA();
+        for (final CardStateName name : copy.getStates()) {
+            final CardState state = copy.getState(name);
+            for (final SpellAbility sa : state.getSpellAbilities()) {
+                dropPerPaymentData(sa, copy, cast);
+            }
+            for (final Trigger t : state.getTriggers()) {
+                dropPerPaymentData(t.getOverridingAbility(), copy, cast);
+            }
+            for (final ReplacementEffect r : state.getReplacementEffects()) {
+                dropPerPaymentData(r.getOverridingAbility(), copy, cast);
+            }
+        }
+    }
+
+    private static void dropPerPaymentData(final SpellAbility root, final Card copy, final SpellAbility cast) {
+        for (SpellAbility part = root; part != null; part = part.getSubAbility()) {
+            if (part == cast || part.getHostCard() != copy) {
+                return;
+            }
+            part.clearLastState();
+            part.clearManaPaid();
+        }
     }
 
 }

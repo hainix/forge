@@ -58,7 +58,7 @@ public class CostPayShards extends CostPart {
     public final String toString() {
         final StringBuilder sb = new StringBuilder();
         sb.append("Pay ");
-        sb.append(Strings.repeat("{M}", Integer.parseInt(getAmount())));
+        sb.append(Strings.repeat("{M}", forge.game.EngineLimits.costCopies(forge.game.EngineLimits.parseSaturating(getAmount()))) /* moxgate 0141: at most COST_PIPS_PER_SHARD pips of text */);
         return sb.toString();
     }
 

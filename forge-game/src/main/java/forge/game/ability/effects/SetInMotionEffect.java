@@ -20,7 +20,8 @@ public class SetInMotionEffect extends SpellAbilityEffect {
 
         int repeats = 1;
         if (sa.hasParam("RepeatNum")) {
-            repeats = AbilityUtils.calculateAmount(source, sa.getParam("RepeatNum"), sa);
+            // moxgate 0141: at most EngineLimits.REPEATS_PER_EFFECT schemes set in motion per effect
+            repeats = forge.game.EngineLimits.repeats(source.getGame(), AbilityUtils.calculateAmount(source, sa.getParam("RepeatNum"), sa));
         }
 
         for (int i = 0; i < repeats; i++) {

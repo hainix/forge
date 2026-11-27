@@ -59,10 +59,10 @@ public class CountersMultiplyEffect extends SpellAbilityEffect {
             }
 
             if (counterType != null) {
-                ge.addCounter(counterType, ge.getCounters(counterType) * n, player, table);
+                ge.addCounter(counterType, forge.game.EngineLimits.saturatingTimes(ge.getCounters(counterType), n), player, table); // moxgate 0141: saturating
             } else {
                 for (Multiset.Entry<CounterType> e : ge.getCounters().entrySet()) {
-                    ge.addCounter(e.getElement(), e.getCount() * n, player, table);
+                    ge.addCounter(e.getElement(), forge.game.EngineLimits.saturatingTimes(e.getCount(), n), player, table); // moxgate 0141: saturating
                 }
             }
         }

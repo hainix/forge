@@ -119,7 +119,8 @@ public class AssembleContraptionEffect extends SpellAbilityEffect {
             return;
         }
 
-        int amount = sa.hasParam("Amount") ? AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("Amount"), sa) : 1;
+        // moxgate 0141: at most EngineLimits.REPEATS_PER_EFFECT assemblies per effect (each runs the replacement handler)
+        int amount = forge.game.EngineLimits.repeats(game, sa.hasParam("Amount") ? AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("Amount"), sa) : 1);
 
         for (GameEntity assembler : assemblers) {
             Player p = assembler instanceof Player ? (Player) assembler
@@ -136,7 +137,7 @@ public class AssembleContraptionEffect extends SpellAbilityEffect {
                     continue;
                 }
                 if(contraptionDeck.isEmpty())
-                    continue;
+                    break; // moxgate 0141: the deck stays empty (no replacement applied), so every later pass is the same
                 Card contraption = contraptionDeck.get(0);
                 contraption = p.getGame().getAction().moveToPlay(contraption, sa, moveParams);
                 int sprocket = contraption.getController().getController().chooseSprocket(contraption);

@@ -37,12 +37,16 @@ public class AddTurnEffect extends SpellAbilityEffect {
 
     @Override
     public void resolve(SpellAbility sa) {
-        final int numTurns = AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("NumTurns"), sa);
+        final int requestedTurns = AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("NumTurns"), sa);
+        // moxgate 0141: one effect queues at most EngineLimits.REPEATS_PER_EFFECT extra turns (each is a whole queued turn
+        // object); the row is written only for a player who really gets them
+        final int numTurns = forge.game.EngineLimits.repeats(requestedTurns);
 
         for (final Player p : getTargetPlayersOnePerTeam(sa)) {
             if (!p.isInGame()) {
                 continue;
             }
+            forge.game.EngineLimits.repeats(p.getGame(), requestedTurns);
             for (int i = 0; i < numTurns; i++) {
                 ExtraTurn extra = p.getGame().getPhaseHandler().addExtraTurn(p);
                 if (sa.hasParam("ExtraTurnDelayedTrigger")) {

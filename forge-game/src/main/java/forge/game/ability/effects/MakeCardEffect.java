@@ -126,8 +126,10 @@ public class MakeCardEffect extends SpellAbilityEffect {
                 ZoneType.smartValueOf(sa.getParamOrDefault("Zone", "Library"));
             if (zone == null) return;
 
-            final int amount = sa.hasParam("Amount") ?
-                    AbilityUtils.calculateAmount(source, sa.getParam("Amount"), sa) : 1;
+            // moxgate 0141: one effect conjures at most EngineLimits.REPEATS_PER_EFFECT cards per name (a whole Card each: Alchemy "conjure N
+            // cards" with a Count$ amount was a heap crash); the row is written here, where the effect really resolves
+            final int amount = forge.game.EngineLimits.repeats(game, sa.hasParam("Amount") ?
+                    AbilityUtils.calculateAmount(source, sa.getParam("Amount"), sa) : 1);
 
             CardCollection cards = new CardCollection();
             final CardZoneTable triggerList = CardZoneTable.getSimultaneousInstance(sa);

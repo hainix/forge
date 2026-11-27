@@ -48,7 +48,7 @@ public class CopySpellAbilityEffect extends SpellAbilityEffect {
         }
         int amount = 1;
         if (sa.hasParam("Amount")) {
-            amount = AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("Amount"), sa);
+            amount = forge.game.EngineLimits.copies(AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("Amount"), sa)); // moxgate 0141: a description says what will be made
         }
         if (amount > 1) {
             sb.append(" ").append(Lang.getNumeral(amount)).append(" times");
@@ -70,6 +70,10 @@ public class CopySpellAbilityEffect extends SpellAbilityEffect {
         if (sa.hasParam("Amount")) {
             amount = AbilityUtils.calculateAmount(card, sa.getParam("Amount"), sa);
         }
+        // moxgate 0141: one effect puts at most EngineLimits.COPIES_PER_EFFECT copies on the stack (each is a whole
+        // SpellAbility, and for a spell a whole copied card); the row is written where copies are really cut, below
+        final int requestedCopies = amount;
+        amount = forge.game.EngineLimits.copies(amount);
 
         List<SpellAbility> tgtSpells = getTargetSpells(sa);
 
@@ -151,6 +155,9 @@ public class CopySpellAbilityEffect extends SpellAbilityEffect {
                         }
                     }
                 } else {
+                    if (requestedCopies > amount) {
+                        forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.COPIES, game); // moxgate 0141
+                    }
                     for (int i = 0; i < amount; i++) {
                         SpellAbility copy = CardFactory.copySpellAbilityAndPossiblyHost(sa, chosenSA, controller);
                         if (sa.hasParam("IgnoreFreeze")) {
@@ -193,6 +200,11 @@ public class CopySpellAbilityEffect extends SpellAbilityEffect {
                     continue;
                 }
                 int extraAmount = addAmount - copies.size();
+                // moxgate 0141: a copy-doubling replacement adds to what was made, never past the one limit per effect
+                if (forge.game.EngineLimits.copiesCut(copies.size(), extraAmount)) {
+                    extraAmount = forge.game.EngineLimits.copiesRoom(copies.size());
+                    forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.COPIES, game);
+                }
                 for (int i = 0; i < extraAmount; i++) {
                     SpellAbility copy = CardFactory.copySpellAbilityAndPossiblyHost(sa, chosenSA, controller);
                     // extra copies added with CopySpellReplacenment currently always has new choose targets

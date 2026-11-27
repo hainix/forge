@@ -144,7 +144,8 @@ public class CostPartMana extends CostPart {
             return manaCostNew.toManaCost();
         }
         if (isCostPayAnyNumberOfTimes) {
-            int timesToPay = AbilityUtils.calculateAmount(sa.getHostCard(), sa.getSVar("NumTimes"), sa);
+            int timesToPay = forge.game.EngineLimits.costCopies( // moxgate 0141: at most COST_PIPS_PER_SHARD copies (one addManaCost per copy)
+                    AbilityUtils.calculateAmount(sa.getHostCard(), sa.getSVar("NumTimes"), sa));
             if (timesToPay == 0) {
                 return ManaCost.ZERO;
             }

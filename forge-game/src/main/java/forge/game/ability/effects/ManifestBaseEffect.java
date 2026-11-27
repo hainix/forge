@@ -28,7 +28,8 @@ public abstract class ManifestBaseEffect extends SpellAbilityEffect {
     public void resolve(SpellAbility sa) {
         final Card source = sa.getHostCard();
         // Usually a number leaving possibility for X, Sacrifice X land: Manifest X creatures.
-        final int amount = sa.hasParam("Amount") ? AbilityUtils.calculateAmount(source, sa.getParam("Amount"), sa) : 1;
+        // moxgate 0141: at most EngineLimits.REPEATS_PER_EFFECT manifests per effect (each moves a card and runs triggers)
+        final int amount = forge.game.EngineLimits.repeats(source.getGame(), sa.hasParam("Amount") ? AbilityUtils.calculateAmount(source, sa.getParam("Amount"), sa) : 1);
 
         for (final Player p : getTargetPlayers(sa, "DefinedPlayer")) {
             manifestLoop(sa, p, amount);

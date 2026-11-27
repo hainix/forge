@@ -43,11 +43,15 @@ public class IncubateEffect extends TokenEffectBase {
     public void resolve(SpellAbility sa) {
         final Card host = sa.getHostCard();
         final Game game = host.getGame();
-        final int times = AbilityUtils.calculateAmount(host, sa.getParamOrDefault("Times", "1"), sa);
+        // moxgate 0141: one effect incubates at most EngineLimits.REPEATS_PER_EFFECT times; the row is written only for a
+        // player who really incubates
+        final int requested = AbilityUtils.calculateAmount(host, sa.getParamOrDefault("Times", "1"), sa);
+        final int times = forge.game.EngineLimits.repeats(requested);
         sa.putParam("WithCountersType", "P1P1");
         sa.putParam("WithCountersAmount", sa.getParamOrDefault("Amount", "1"));
 
         for (final Player p : getTargetPlayers(sa)) {
+            forge.game.EngineLimits.repeats(game, requested); // moxgate 0141
             for (int i = 0; i < times; i++) {
                 CardZoneTable triggerList = new CardZoneTable();
                 MutableBoolean combatChanged = new MutableBoolean(false);

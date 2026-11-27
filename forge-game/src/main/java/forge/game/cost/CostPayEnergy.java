@@ -62,7 +62,7 @@ public class CostPayEnergy extends CostPart {
         if (getAmount().equals("X")) {
             sb.append("X {E}");
         } else {
-            sb.append(Strings.repeat("{E}", Integer.parseInt(getAmount())));
+            sb.append(Strings.repeat("{E}", forge.game.EngineLimits.costCopies(forge.game.EngineLimits.parseSaturating(getAmount()))) /* moxgate 0141: at most COST_PIPS_PER_SHARD pips of text */);
         }
         return sb.toString();
     }

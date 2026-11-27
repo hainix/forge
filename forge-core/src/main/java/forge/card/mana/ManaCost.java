@@ -77,8 +77,30 @@ public final class ManaCost implements Comparable<ManaCost>, Iterable<ManaCostSh
         sealClass(shards0);
     }
 
+    /**
+     * moxgate 0141 (2026-11-27, r3 OOM): the most pips of ONE shard kind a ManaCost holds (the same number as
+     * forge.game.EngineLimits.COST_PIPS_PER_SHARD, which forge-core cannot see; CostMultiplierLimitTest locks them equal).
+     * A pip is a list entry, so a cost built from a huge multiplied amount was a list of billions.
+     */
+    public static final int MAX_PIPS_PER_SHARD = 1_000;
+
+    /** {@code shards0}, or a copy holding at most MAX_PIPS_PER_SHARD pips of each kind (order kept). */
+    private static List<ManaCostShard> capPips(final List<ManaCostShard> shards0) {
+        if (shards0.size() <= MAX_PIPS_PER_SHARD) {
+            return shards0; // no kind can pass the cap: the common case, no allocation
+        }
+        final int[] seen = new int[ManaCostShard.values().length];
+        final List<ManaCostShard> kept = new java.util.ArrayList<>();
+        for (final ManaCostShard sh : shards0) {
+            if (seen[sh.ordinal()]++ < MAX_PIPS_PER_SHARD) {
+                kept.add(sh);
+            }
+        }
+        return kept.size() == shards0.size() ? shards0 : kept;
+    }
+
     private void sealClass(List<ManaCostShard> shards0) {
-        this.shards = Collections.unmodifiableList(shards0);
+        this.shards = Collections.unmodifiableList(capPips(shards0)); // moxgate 0141
         this.stringValue = this.getSimpleString();
     }
 
@@ -397,7 +419,8 @@ public final class ManaCost implements Comparable<ManaCost>, Iterable<ManaCostSh
      * @return
      */
     public static ManaCost combine(ManaCost a, ManaCost b) {
-        ManaCost res = new ManaCost(a.genericCost + b.genericCost);
+        // moxgate 0141: the generic sum saturates instead of wrapping negative
+        ManaCost res = new ManaCost((int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, (long) a.genericCost + b.genericCost)));
         List<ManaCostShard> sh = Lists.newArrayList();
         sh.addAll(a.shards);
         sh.addAll(b.shards);

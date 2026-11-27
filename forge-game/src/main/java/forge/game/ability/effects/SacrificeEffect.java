@@ -60,6 +60,9 @@ public class SacrificeEffect extends SpellAbilityEffect {
             if (n > 0) {
                 Cost cumCost = new Cost(sa.getParam("CumulativeUpkeep"), true);
                 payCost.mergeTo(cumCost, n, sa);
+                if (n > forge.game.EngineLimits.MANA_PER_ACTIVATION) { // moxgate 0141: mergeTo cut the multiplication; say so once per game
+                    forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.COST, game);
+                }
             }
 
             game.updateLastStateForCard(host);

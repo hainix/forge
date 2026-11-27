@@ -162,6 +162,9 @@ public class DamageDealEffect extends DamageBaseEffect {
                     AbilityUtils.calculateAmount(hostCard, sa.getParam("ChoiceAmount"), sa) : 1;
             if (sa.hasParam("Random")) { // only for Whimsy and Faerie Dragon
                 for (int i = 0; i < n; i++) {
+                    if (choices.isEmpty()) {
+                        break; // moxgate 0141: each pick removes its choice, so a larger ChoiceAmount picked "nothing" (a null target) per pass
+                    }
                     GameEntity random = Aggregates.random(choices);
                     tgts.add(random);
                     choices.remove(random);

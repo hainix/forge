@@ -63,7 +63,13 @@ public class ManaReflectedEffect extends SpellAbilityEffect {
      */
     private static String generatedReflectedMana(final SpellAbility sa, final Collection<String> colors, final Player player) {
         // Calculate generated mana here for stack description and resolving
-        final int amount = sa.hasParam("Amount") ? AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("Amount"), sa) : 1;
+        final int rawAmount = sa.hasParam("Amount") ? AbilityUtils.calculateAmount(sa.getHostCard(), sa.getParam("Amount"), sa) : 1;
+        // moxgate 0141: one activation makes at most EngineLimits.MANA_PER_ACTIVATION mana, so the Amount is cut here, at the one read
+        // (the loops below spelled it out one token per unit, and base * amount wrapped); the row is written where this really resolves
+        final int amount = forge.game.EngineLimits.mana(rawAmount);
+        if (rawAmount > forge.game.EngineLimits.MANA_PER_ACTIVATION) {
+            forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.MANA, player.getGame());
+        }
         final StringBuilder sb = new StringBuilder();
 
         if (sa.getManaPart().isComboMana()) {
@@ -71,7 +77,7 @@ public class ManaReflectedEffect extends SpellAbilityEffect {
             for (Map.Entry<Byte, Integer> e : choices.entrySet()) {
                 Byte chosenColor = e.getKey();
                 String choice = MagicColor.toShortString(chosenColor);
-                Integer count = e.getValue();
+                Integer count = forge.game.EngineLimits.mana(e.getValue()); // moxgate 0141: whatever the chooser returned, at most the limit
                 while (count > 0) {
                     if (sb.length() > 0) {
                         sb.append(" ");
@@ -124,7 +130,7 @@ public class ManaReflectedEffect extends SpellAbilityEffect {
         } else if (StringUtils.isNumeric(baseMana)) {
             // if baseMana is an integer(colorless), just multiply amount and baseMana
             final int base = Integer.parseInt(baseMana);
-            sb.append(base * amount);
+            sb.append(forge.game.EngineLimits.saturatingTimes(base, amount)); // moxgate 0141: saturating; produceMana cuts the token to the limit
         } else {
             for (int i = 0; i < amount; i++) {
                 if (i != 0) {

@@ -34,6 +34,7 @@ public class TimeTravelEffect extends SpellAbilityEffect {
         final Card host = sa.getHostCard();
         final Game game = host.getGame();
         int num = sa.hasParam("Amount") ? AbilityUtils.calculateAmount(host, sa.getParam("Amount"), sa) : 1;
+        num = forge.game.EngineLimits.repeats(game, num); // moxgate 0141: at most REPEATS_PER_EFFECT passes (each asks the player)
 
         PlayerController pc = activator.getController();
 

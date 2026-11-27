@@ -44,6 +44,7 @@ public class ImmediateTriggerEffect extends SpellAbilityEffect {
         if (amt <= 0) {
             return;
         }
+        amt = forge.game.EngineLimits.copies(game, amt); // moxgate 0141: each is a trigger that goes on the stack
 
         Map<String, String> mapParams = Maps.newHashMap(sa.getMapParams());
         mapParams.put("Mode", TriggerType.Immediate.name());

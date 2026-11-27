@@ -2,9 +2,6 @@ package forge.game.ability.effects;
 
 import java.util.Map;
 
-import org.apache.commons.lang3.StringUtils;
-
-
 import forge.card.ColorSet;
 import forge.card.MagicColor;
 import forge.game.ability.AbilityKey;
@@ -72,9 +69,15 @@ public class ReplaceManaEffect extends SpellAbilityEffect {
             }
         } else if (sa.hasParam("ReplaceAmount")) {
             // replace amount = multiples
-            replaced = StringUtils.repeat(replaced, " ", Integer.parseInt(sa.getParam("ReplaceAmount")));
+            // moxgate 0141: a multiplier past the int range reads as the ceiling instead of throwing, and the result is
+            // never more than EngineLimits.MANA_PER_ACTIVATION units however many doublers have already run
+            final int times = forge.game.EngineLimits.parseSaturating(sa.getParam("ReplaceAmount"));
+            if ((long) forge.game.EngineLimits.manaUnits(replaced) * times > forge.game.EngineLimits.MANA_PER_ACTIVATION) {
+                forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.MANA, card.getGame()); // a real replacement: the row
+            }
+            replaced = forge.game.EngineLimits.repeatMana(replaced, times);
         }
-        params.put(AbilityKey.Mana, replaced);
+        params.put(AbilityKey.Mana, forge.game.EngineLimits.mana(replaced)); // moxgate 0141
         // effect was updated
         params.put(AbilityKey.ReplacementResult, ReplacementResult.Updated);
     }
