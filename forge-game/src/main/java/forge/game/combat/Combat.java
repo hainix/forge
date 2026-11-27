@@ -182,7 +182,10 @@ public class Combat {
         for (Card c : game.getCardsIncludePhasingIn(ZoneType.Battlefield)) {
             c.getDamageHistory().endCombat();
         }
-        playerWhoAttacks.clearAttackedPlayersMyCombat();
+        // moxgate 2HG stage 3: every attacking head remembers whom it attacked this combat (one head outside a shared-turns game)
+        for (final Player head : getAttackingPlayers()) {
+            head.clearAttackedPlayersMyCombat();
+        }
 
         //update view for all attackers and blockers
         for (Card c : attackers) {
@@ -194,12 +197,128 @@ public class Combat {
     }
 
     public final void clearAttackers() {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         for (final Card attacker : getAttackers()) {
             removeFromCombat(attacker);
+        }
+    
+        } finally {
+            epoch_.exit();
+        }
+    }
+
+    /**
+     * moxgate 2HG stage 2 (CR 805.10b): clear only the attackers {@code who} controls. In a shared-turns combat each head
+     * declares its own creatures and a head's re-ask loop must not wipe its partner's declaration, which
+     * {@link #clearAttackers} would. Outside a shared-turns combat every attacker is the attacking player's own, so this
+     * clears them all, exactly as {@link #clearAttackers} does.
+     */
+    public final void clearAttackersControlledBy(final Player who) {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
+        final boolean shared = getAttackingPlayers().size() > 1;
+        for (final Card attacker : getAttackers()) {
+            if (!shared || who.equals(attacker.getController())) {
+                removeFromCombat(attacker);
+            }
+        }
+    
+        } finally {
+            epoch_.exit();
         }
     }
 
     public final Player getAttackingPlayer() {
+        return playerWhoAttacks;
+    }
+
+    /**
+     * moxgate 2HG stage 2 (CR 805.10a): every player who attacks in this combat. The player who attacks alone in every
+     * game except a shared-turns game ({@code GameRules.sharedTeamTurns}), where it is the whole attacking team (the
+     * in-game members of {@link #getAttackingPlayer}'s team, in seat order). {@link #getAttackingPlayer} stays the
+     * primary head the combat was built for.
+     */
+    public final List<Player> getAttackingPlayers() {
+        final Game game = playerWhoAttacks.getGame();
+        if (game == null || !game.getRules().isSharedTeamTurns() || playerWhoAttacks.getTeam() < 0) {
+            return Collections.singletonList(playerWhoAttacks);
+        }
+        // stage 3: the team in TURN order from the primary head (an Archenemy hero team is not contiguous in seat order).
+        // Asked for on every attack check, so it is kept for as long as the same players are in the game.
+        int stamp = 0;
+        for (final Player rp : game.getRegisteredPlayers()) {
+            stamp = stamp * 2 + (rp.isInGame() ? 1 : 0);
+        }
+        if (headsCache == null || headsStamp != stamp) {
+            final List<Player> heads = new ArrayList<>(game.getPhaseHandler().headsOf(game.getPhaseHandler().firstOfTeam(playerWhoAttacks)));
+            if (!heads.contains(playerWhoAttacks)) {
+                heads.add(0, playerWhoAttacks); // a primary head who has left the game still owns the combat
+            }
+            headsCache = Collections.unmodifiableList(heads);
+            headsStamp = stamp;
+        }
+        return headsCache;
+    }
+
+    private List<Player> headsCache;
+    private int headsStamp = -1;
+
+    /** moxgate 2HG stage 3: is {@code p} one of the heads attacking in this combat? */
+    public final boolean isAttackingPlayer(final Player p) {
+        return getAttackingPlayers().contains(p);
+    }
+
+    /**
+     * moxgate 2HG stage 3 (CR 805.10c): "the attacking player" for one attacker. In a shared-turns combat it is the
+     * controller of {@code attacker}; outside one it is the one attacking player, as before.
+     */
+    public final Player getAttackingPlayerOf(final Card attacker) {
+        if (attacker != null) {
+            final Player ctrl = attacker.getController();
+            final List<Player> heads = getAttackingPlayers();
+            if (heads.size() > 1 && heads.contains(ctrl)) {
+                return ctrl;
+            }
+        }
+        return playerWhoAttacks;
+    }
+
+    /**
+     * moxgate 2HG stage 3 (CR 805.10c): "the attacking player" an ability or rule refers to when {@code related} is the card
+     * it is about. A creature that attacks answers with its controller, a creature that blocks with the controller of the
+     * attacker it blocks (the first, when it blocks several); with no attacker in context the CONTROLLER of the ability
+     * chooses one specific attacking player (heuristic: {@code chooser} when it attacks with something, else the first head
+     * that does, else the primary head). One attacking player outside a shared-turns game.
+     */
+    public final Player getAttackingPlayerRelatedTo(final Card related, final Player chooser) {
+        final List<Player> heads = getAttackingPlayers();
+        if (heads.size() <= 1) {
+            return playerWhoAttacks;
+        }
+        if (related != null) {
+            if (isAttacking(related)) {
+                return getAttackingPlayerOf(related);
+            }
+            if (isBlocking(related)) {
+                final List<Card> blocked = getAttackersBlockedBy(related);
+                if (!blocked.isEmpty()) {
+                    return getAttackingPlayerOf(blocked.get(0));
+                }
+            }
+        }
+        if (chooser != null && heads.contains(chooser) && !CardLists.filterControlledBy(getAttackers(), chooser).isEmpty()) {
+            return chooser;
+        }
+        for (final Player head : heads) {
+            if (!CardLists.filterControlledBy(getAttackers(), head).isEmpty()) {
+                return head;
+            }
+        }
         return playerWhoAttacks;
     }
 
@@ -213,9 +332,16 @@ public class Combat {
     //gets attacked player opponents (ignores planeswalkers)
     public final FCollection<Player> getAttackedOpponents(Player atk) {
         FCollection<Player> attackedOpps = new FCollection<>();
-        if (atk == playerWhoAttacks) {
+        if (atk == playerWhoAttacks && getAttackingPlayers().size() == 1) {
             for (Player defender : getDefendingPlayers()) {
                 if (!getAttackersOf(defender).isEmpty()) {
+                    attackedOpps.add(defender);
+                }
+            }
+        } else if (getAttackingPlayers().contains(atk)) {
+            // moxgate 2HG stage 3 (CR 805.10c): in a shared-turns combat each attacking head's opponents are the ones ITS creatures attack
+            for (Player defender : getDefendingPlayers()) {
+                if (!CardLists.filterControlledBy(getAttackersOf(defender), atk).isEmpty()) {
                     attackedOpps.add(defender);
                 }
             }
@@ -268,6 +394,10 @@ public class Combat {
         addAttacker(c, defender, null);
     }
     public final void addAttacker(final Card c, GameEntity defender, AttackingBand band) {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         Collection<AttackingBand> attackersOfDefender = attackedByBands.get().get(defender);
         if (attackersOfDefender == null) {
             System.out.println("Trying to add Attacker " + c + " to missing defender " + defender);
@@ -288,6 +418,10 @@ public class Combat {
         }
         if (isRealCombat()) {
             c.updateAttackingForView();
+        }
+    
+        } finally {
+            epoch_.exit();
         }
     }
 
@@ -396,11 +530,36 @@ public class Combat {
 
     // Some cards in Alpha may UNBLOCK an attacker, so second parameter is not always-true
     public final void setBlocked(final Card attacker, boolean value) {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         getBandOfAttackerNotNull(attacker).setBlocked(value); // called by Curtain of Light, Dazzling Beauty, Trap Runner
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final void addBlocker(final Card attacker, final Card blocker) {
-        final AttackingBand band = getBandOfAttackerNotNull(attacker);
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
+        // moxgate hypothetical-combat guard (sibling of patches/0001 — see
+        // docs/runbooks/forge-ai-eval-race.md, the "No band for attacker" class): the AI builds
+        // throwaway predicted Combats (ComputerUtil.predictNextCombatsRemainingLife ->
+        // AiBlockController.makeTradeBlocks) in which a card can be iterated as a blockable
+        // attacker while absent from every live AttackingBand (band desync across the multi-pass
+        // re-clear). getBandOfAttackerNotNull then throws "No band for attacker ..."; on the
+        // UNGUARDED attacker-declaration path (AiAttackController.predictNextCombatsRemainingLife)
+        // that NPE escapes to the game worker and ends the whole game. A band-less attacker is
+        // simply not a real blockable attacker, so skipping it is correct for prediction and
+        // impossible in a real combat (real attackers always have a band).
+        final AttackingBand band = getBandOfAttacker(attacker);
+        if (band == null) {
+            return;
+        }
         blockedBands.get().put(band, blocker);
         // If damage is already assigned, add this blocker as a "late entry"
         if (blockersOrderedForDamageAssignment.get().containsKey(attacker)) {
@@ -409,10 +568,18 @@ public class Combat {
         if (isRealCombat()) {
             blocker.updateBlockingForView();
         }
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     // remove blocker from specific attacker
     public final void removeBlockAssignment(final Card attacker, final Card blocker) {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         AttackingBand band = getBandOfAttackerNotNull(attacker);
         Collection<Card> cc = blockedBands.get().get(band);
         if (cc != null) {
@@ -421,14 +588,26 @@ public class Combat {
         if (isRealCombat()) {
             blocker.updateBlockingForView();
         }
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     // remove blocker from everywhere
     public final void undoBlockingAssignment(final Card blocker) {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         CardCollection toRemove = new CardCollection(blocker);
         blockedBands.get().values().removeAll(toRemove);
         if (isRealCombat()) {
             blocker.updateBlockingForView();
+        }
+    
+        } finally {
+            epoch_.exit();
         }
     }
 
@@ -531,13 +710,14 @@ public class Combat {
         }
 
         // Damage Ordering needs to take cards like Melee into account, is that happening?
-        CardCollection orderedBlockers = playerWhoAttacks.getController().orderBlockers(attacker, blockers); // we know there's a list
+        final Player orderingPlayer = getAttackingPlayerOf(attacker); // moxgate 2HG stage 3: the attacker's controller (805.10c)
+        CardCollection orderedBlockers = orderingPlayer.getController().orderBlockers(attacker, blockers); // we know there's a list
         blockersOrderedForDamageAssignment.get().put(attacker, orderedBlockers);
 
         // Display the chosen order of blockers in the log
         // TODO: this is best done via a combat panel update
         StringBuilder sb = new StringBuilder();
-        sb.append(playerWhoAttacks.getName());
+        sb.append(orderingPlayer.getName());
         sb.append(" has ordered blockers for ");
         sb.append(attacker);
         sb.append(": ");
@@ -563,7 +743,7 @@ public class Combat {
         if (oldBlockers == null || oldBlockers.isEmpty()) {
             blockersOrderedForDamageAssignment.get().put(attacker, new CardCollection(blocker));
         } else if (this.legacyOrderCombatants) {
-            CardCollection orderedBlockers = playerWhoAttacks.getController().orderBlocker(attacker, blocker, oldBlockers);
+            CardCollection orderedBlockers = getAttackingPlayerOf(attacker).getController().orderBlocker(attacker, blocker, oldBlockers);
             blockersOrderedForDamageAssignment.get().put(attacker, orderedBlockers);
         } else {
             oldBlockers.add(blocker);
@@ -591,6 +771,10 @@ public class Combat {
 
     // removes references to this attacker from all indices and orders
     public void unregisterAttacker(final Card c, AttackingBand ab) {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         blockersOrderedForDamageAssignment.get().remove(c);
 
         Collection<Card> blockers = blockedBands.get().get(ab);
@@ -620,20 +804,36 @@ public class Combat {
                 }
             }
         }
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     // removes references to this defender from all indices and orders
     public void unregisterDefender(final Card c, AttackingBand bandBeingBlocked) {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         attackersOrderedForDamageAssignment.get().remove(c);
         for (Card atk : bandBeingBlocked.getAttackers()) {
             if (blockersOrderedForDamageAssignment.get().containsKey(atk)) {
                 blockersOrderedForDamageAssignment.get().get(atk).remove(c);
             }
         }
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     // remove a combatant whose side is unknown
     public final void removeFromCombat(final Card c) {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         AttackingBand ab = getBandOfAttacker(c);
         if (ab != null) {
             unregisterAttacker(c, ab);
@@ -674,9 +874,31 @@ public class Combat {
         if (isRealCombat()) {
             c.updateBlockingForView();
         }
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
+    // moxgate 0002 (perf, epoch; class GameEpoch in 0114): checkStateEffects calls this on every check; it is a mutation only when it removed
+    // someone, so the boundary bumps the epoch only then (a quiet call must not invalidate the static-pass record).
     public final boolean removeAbsentCombatants() {
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        boolean changed = false;
+        try {
+            changed = removeAbsentCombatantsImpl();
+            return changed;
+        } finally {
+            if (changed) {
+                epoch_.exit();
+            } else {
+                epoch_.exitQuiet();
+            }
+        }
+    }
+
+    private boolean removeAbsentCombatantsImpl() {
         // CR 506.4 iterate all attackers and remove illegal declarations
         CardCollection missingCombatants = new CardCollection();
         for (Entry<GameEntity, AttackingBand> ee : attackedByBands.get().entries()) {
@@ -705,6 +927,7 @@ public class Combat {
             removeFromCombat(c);
         }
         return true;
+    
     }
 
     // Call this method right after turn-based action of declare blockers has been performed
@@ -716,7 +939,9 @@ public class Combat {
             ab.setBlocked(isBlocked);
 
             if (!isBlocked && !ab.isEmpty()) {
-                defendersByAttackingPlayer.put(ab.getAttackers().getFirst().getController(), getDefenderByAttacker(ab));
+                // moxgate 2HG stage 3 (CR 805.10c): the attacking player of the band's first attacker via getAttackingPlayerOf (its
+                // controller in a shared-turns combat, else the one attacking player as before; upstream keys on the controller alone)
+                defendersByAttackingPlayer.put(getAttackingPlayerOf(ab.getAttackers().getFirst()), getDefenderByAttacker(ab));
                 for (Card attacker : ab.getAttackers()) {
                     // Run Unblocked Trigger
                     final Map<AbilityKey, Object> runParams = AbilityKey.newMap();
@@ -742,6 +967,7 @@ public class Combat {
         boolean assignedDamage = false;
 
         for (final Card blocker : blockers) {
+            try { // moxgate 0002 (owner 2026-11-11, one throw must not end the game): a blocker whose assignment throws deals nothing; the rest still assign
             if (!dealDamageThisPhase(blocker, firstStrikeDamage)) {
                 continue;
             }
@@ -758,7 +984,8 @@ public class Combat {
             final int damage = blocker.getNetCombatDamage();
 
             if (attackers != null && !attackers.isEmpty()) {
-                Player attackingPlayer = getAttackingPlayer();
+                // moxgate 2HG stage 3 (CR 805.10c): the attacking player is the controller of the attacker in question
+                Player attackingPlayer = getAttackingPlayerOf(attackers.isEmpty() ? null : attackers.getFirst());
                 Player assigningPlayer = blocker.getController();
 
                 Player defender = null;
@@ -788,6 +1015,9 @@ public class Combat {
                     }
                 }
             }
+            } catch (final RuntimeException ex) {
+                skipDamageAssignment(ex, blocker);
+            }
         }
         return assignedDamage;
     }
@@ -799,6 +1029,7 @@ public class Combat {
         boolean assignedDamage = false;
         while (!attackers.isEmpty()) {
             final Card attacker = attackers.getFirst();
+            try { // moxgate 0002 (see assignBlockersDamage): the attacker leaves the queue on a throw, so the loop always ends
             if (!dealDamageThisPhase(attacker, firstStrikeDamage)) {
                 attackers.remove(attacker);
                 continue;
@@ -825,7 +1056,11 @@ public class Combat {
             }
 
             GameEntity defender = getDefenderByAttacker(band);
-            Player assigningPlayer = attacker.getController();
+            // moxgate 2HG stage 2 (CR 805.10f): in a shared-turns combat each attacker's own controller assigns its damage; otherwise
+            // the attacking player, as before (upstream uses the attacker's controller always, which differs only for a creature
+            // that changed controller after it was declared as an attacker)
+            final Player attackingPlayer = getAttackingPlayers().size() > 1 ? attacker.getController() : getAttackingPlayer();
+            Player assigningPlayer = attackingPlayer;
             orderedBlockers = blockersOrderedForDamageAssignment.get().get(attacker);
             // Defensive Formation is very similar to Banding with Blockers
             // It allows the defending player to assign damage instead of the attacking player
@@ -890,7 +1125,17 @@ public class Combat {
             }
             if (assignToPlayer) {
                 attackers.remove(attacker);
-                damageMap.get().put(attacker, defender, damageDealt);
+                // moxgate patch 0002 (third guard): defender can be null here. getDefenderByAttacker
+                // only matches a band that is still in attackedByBands, but getBandOfAttacker falls
+                // back to the combat LKI cache, whose band is NOT in that map -- so an attacker that
+                // left combat while this loop was running (the loop captures getAttackers() once and
+                // then re-enters player controllers) resolves a non-null band and a null defender.
+                // damageMap is a Guava HashBasedTable, which throws on a null column key, and that
+                // NPE escapes to GameSession.runGame and ends the whole game. No defender means no
+                // legal recipient, so the damage is simply not assigned (CR 506.4).
+                if (defender != null) {
+                    damageMap.get().put(attacker, defender, damageDealt);
+                }
             }
             else if (orderedBlockers == null || orderedBlockers.isEmpty()) {
                 attackers.remove(attacker);
@@ -899,17 +1144,29 @@ public class Combat {
                     Card chosen = attacker.getController().getController().chooseCardsForEffect(getDefendersCreatures(),
                             emptySA, Localizer.getInstance().getMessage("lblChooseCreature"), 1, 1, false, null).get(0);
                     damageMap.get().put(attacker, chosen, damageDealt);
-                } else if (trampler || !band.isBlocked()) { // this is called after declare blockers, no worries 'bout nulls in isBlocked
+                } else if (trampler || !Boolean.TRUE.equals(band.isBlocked())) { // moxgate patch 0002 (second guard): band.isBlocked()
+                    // can still be a null Boolean here (its setter is only reached via fireTriggersForUnblockedAttackers, and a band
+                    // can arrive at damage assignment without ever going through that path) -- guard like every other isBlocked()
+                    // caller in this file (see isBlocked(Card) L366, isUnblocked L956, getUnblockedAttackers L962) instead of
+                    // auto-unboxing a null Boolean into an NPE that kills the whole game session. Treat "not yet determined" as
+                    // "not blocked", same as isBlocked(Card) does, so an unset band still gets its damage routed to the defender here.
                     if (defender == null) {
+                        // Upstream's recovery is a no-op by construction: getDefenderPlayerByAttacker
+                        // re-walks getDefenderByAttacker(getBandOfAttacker(c)), the same lookup that
+                        // just produced null. Kept because it does answer for the battle/planeswalker
+                        // shapes, but it can still hand back null. (The upstream System.err trace that
+                        // sat here is dropped -- it fired on exactly this path and only spammed ops.)
                         defender = getDefenderPlayerByAttacker(attacker);
-                        System.err.println("[COMBAT] defender is null, getDefenderPlayerByAttacker(attacker) result: " + defender);
                     }
-                    // this will fail if defender is null, and it doesn't allow null values..
-                    damageMap.get().put(attacker, defender, damageDealt);
+                    // moxgate patch 0002 (third guard): see the assignToPlayer branch above. A null
+                    // defender is a Guava null column key, i.e. an NPE that ends the game session.
+                    if (defender != null) {
+                        damageMap.get().put(attacker, defender, damageDealt);
+                    }
                 } // No damage happens if blocked but no blockers left
             } else {
                 Map<Card, Integer> map = assigningPlayer.getController().assignCombatDamage(attacker, orderedBlockers, attackers,
-                        damageDealt, defender, divideCombatDamageAsChoose || attacker.getController() != assigningPlayer || !this.legacyOrderCombatants);
+                        damageDealt, defender, divideCombatDamageAsChoose || attackingPlayer != assigningPlayer || !this.legacyOrderCombatants);
 
                 attackers.remove(attacker);
                 // player wants to assign another first
@@ -933,8 +1190,30 @@ public class Combat {
                     }
                 }
             } // if !hasFirstStrike ...
+            } catch (final RuntimeException ex) {
+                attackers.remove(attacker);
+                skipDamageAssignment(ex, attacker);
+            }
         } // for
         return assignedDamage;
+    }
+
+    /** moxgate 0002 (ThrowRecovery): one combatant's damage assignment threw; contain it (it deals nothing) or rethrow. */
+    private void skipDamageAssignment(final RuntimeException ex, final Card combatant) {
+        final Game g = combatant.getGame();
+        if (!g.getStack().throwRecovery().contain(ex, "combatDamage", combatant)) {
+            throw ex;
+        }
+        didNothingRow(combatant.getController(), combatant);
+    }
+
+    /** The "X ran into an error and was skipped" log row (ThrowRecovery's one line); a courtesy that never undoes the containment. */
+    private static void didNothingRow(final Player who, final Card host) {
+        try {
+            forge.game.trigger.WrappedAbility.didNothingRow(who, host, "error");
+        } catch (final RuntimeException rowFailed) {
+            // ignored
+        }
     }
 
     private boolean dealDamageThisPhase(Card combatant, boolean firstStrikeDamage) {
@@ -960,6 +1239,10 @@ public class Combat {
     }
 
     public void dealAssignedDamage() {
+        // moxgate 0002 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(playerWhoAttacks == null ? null : playerWhoAttacks.getGame());
+        epoch_.enter();
+        try {
         final Game game = playerWhoAttacks.getGame();
         game.copyLastState();
 
@@ -970,6 +1253,28 @@ public class Combat {
 
         // copy last state again for dying replacement effects
         game.copyLastState();
+
+        } catch (final RuntimeException ex) {
+            // moxgate 0002 (ThrowRecovery): the damage step threw. What was assigned is dropped (dealDamage clears the table only on
+            // success, and a stale entry would be dealt again at the next damage step), damage already dealt to players is settled
+            // (it sits in a pending total until their next damage event), and the game goes on to priority as usual.
+            final Game g = playerWhoAttacks == null ? null : playerWhoAttacks.getGame();
+            if (g == null || !g.getStack().throwRecovery().contain(ex, "combatDamage", null)) {
+                throw ex;
+            }
+            final Card source = damageMap.get().isEmpty() ? null : damageMap.get().rowKeySet().iterator().next();
+            damageMap.get().clear();
+            for (final Player p : g.getPlayers()) {
+                try {
+                    p.processDamage();
+                } catch (final RuntimeException ignored) {
+                    // best effort: the step is already abandoned
+                }
+            }
+            didNothingRow(source == null ? null : source.getController(), source);
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final boolean isUnblocked(final Card att) {
