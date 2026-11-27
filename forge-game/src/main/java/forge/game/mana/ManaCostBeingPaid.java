@@ -136,11 +136,25 @@ public class ManaCostBeingPaid {
         cntX = manaCostBeingPaid.cntX;
     }
 
+    /**
+     * Moxgate (zero-waste pass, patch 0013): put this cost back to the state of {@code o}. A test or failed payment
+     * mutates the cost it is handed; the caller that re-solves restores it first.
+     */
+    public void restoreFrom(ManaCostBeingPaid o) {
+        unpaidShards.clear();
+        for (Entry<ManaCostShard, ShardCount> m : o.unpaidShards.entrySet()) {
+            unpaidShards.put(m.getKey(), new ShardCount(m.getValue()));
+        }
+        xManaCostPaidByColor = o.xManaCostPaidByColor == null ? null : Maps.newHashMap(o.xManaCostPaidByColor);
+        sunburstMap = o.sunburstMap;
+        cntX = o.cntX;
+    }
+
     public ManaCostBeingPaid(ManaCost manaCost) {
         if (manaCost == null) { return; }
         for (ManaCostShard shard : manaCost) {
             if (shard == ManaCostShard.X) {
-                cntX++;
+                cntX = Math.min(cntX + 1, forge.game.EngineLimits.COST_PIPS_PER_SHARD); // moxgate 0141
             } else {
                 increaseShard(shard, 1, false);
             }
@@ -238,7 +252,7 @@ public class ManaCostBeingPaid {
     }
 
     public final void setXManaCostPaid(final int xPaid, final String xColor) {
-        int xCost = xPaid * cntX;
+        int xCost = forge.game.EngineLimits.saturatingTimes(xPaid, cntX); // moxgate 0141: saturating; increaseShard caps the count
         cntX = 0;
 
         ManaCostShard shard;
@@ -260,10 +274,13 @@ public class ManaCostBeingPaid {
         if (toAdd <= 0) { return; }
 
         ShardCount sc = unpaidShards.computeIfAbsent(shard, k -> new ShardCount());
+        // moxgate 0141: a shard holds at most COST_PIPS_PER_SHARD pips, summed saturating. Every per-unit expansion of a cost (the
+        // shard list, toString, the iterator behind toManaCost, the AI and the pay window) is bounded by this one stored count; a
+        // cumulative upkeep of 2^31 - 1 age counters was a 4 GB list (r3 OOM 2026-11-27).
         if (forX) {
-            sc.xCount += toAdd;
+            sc.xCount = Math.min(forge.game.EngineLimits.saturatingPlus(sc.xCount, toAdd), forge.game.EngineLimits.COST_PIPS_PER_SHARD);
         }
-        sc.totalCount += toAdd;
+        sc.totalCount = Math.min(forge.game.EngineLimits.saturatingPlus(sc.totalCount, toAdd), forge.game.EngineLimits.COST_PIPS_PER_SHARD);
     }
 
     public final void decreaseGenericMana(final int manaToSubtract) {
@@ -302,7 +319,9 @@ public class ManaCostBeingPaid {
                             if (sc.xCount > sc.totalCount) {
                                 sc.xCount = sc.totalCount;
                             }
-                            // nothing more left in otherSubtract
+                            // nothing more left in otherSubtract: spend it, so the next
+                            // hybrid-family loop below cannot consume the same pip again
+                            otherSubtract = 0;
                             break;
                         }
                     }
@@ -322,7 +341,9 @@ public class ManaCostBeingPaid {
                             if (sc.xCount > sc.totalCount) {
                                 sc.xCount = sc.totalCount;
                             }
-                            // nothing more left in otherSubtract
+                            // nothing more left in otherSubtract: spend it, so the next
+                            // hybrid-family loop below cannot consume the same pip again
+                            otherSubtract = 0;
                             break;
                         }
                     }
@@ -342,7 +363,9 @@ public class ManaCostBeingPaid {
                             if (sc.xCount > sc.totalCount) {
                                 sc.xCount = sc.totalCount;
                             }
-                            // nothing more left in otherSubtract
+                            // nothing more left in otherSubtract: spend it, so the next
+                            // hybrid-family loop below cannot consume the same pip again
+                            otherSubtract = 0;
                             break;
                         }
                     }
@@ -362,7 +385,9 @@ public class ManaCostBeingPaid {
                             if (sc.xCount > sc.totalCount) {
                                 sc.xCount = sc.totalCount;
                             }
-                            // nothing more left in otherSubtract
+                            // nothing more left in otherSubtract: spend it, so the next
+                            // hybrid-family loop below cannot consume the same pip again
+                            otherSubtract = 0;
                             break;
                         }
                     }
@@ -481,15 +506,79 @@ public class ManaCostBeingPaid {
 
         byte inColor = mana.getColor();
         byte outColor = pool.getPossibleColorUses(inColor);
-        return tryPayMana(inColor, IterableUtil.filter(unpaidShards.keySet(), predCanBePaid), outColor) != null;
+        Iterable<ManaCostShard> payable = IterableUtil.filter(unpaidShards.keySet(), predCanBePaid);
+        if (moxPhyrexianGuard != null) {
+            payable = moxSparePhyrexianPips(payable, mana, outColor);
+        }
+        return tryPayMana(inColor, payable, outColor, pool) != null;
     }
-    
+
+    // Moxgate (br-20261030-to3kzq, br-20261031-0ej00r): a hand click may spend a floating mana on a Phyrexian pip
+    // only while the rest can still pay everything that is not a Phyrexian pip. The rank below puts a Phyrexian pip
+    // (8) above generic (2), so BBBB clicked before the life click paid three {B/P} and one {1} of K'rrik's
+    // {4}{B/P}{B/P}{B/P}, left {1} for the two {C} and no pip for life: stranded. The player chooses how a cost is
+    // paid (CR 601.2h, 107.4f), and 2 life is theirs to spend, so the mana goes on the generic part whenever
+    // finishing by life needs it there. Armed by InputPayMana around ONE human click only (null = the stock rank for
+    // the AI payer, Auto, ManaPlanner and every other caller); the predicate is asked "may this mana pay a pip?".
+    private Predicate<Mana> moxPhyrexianGuard = null;
+
+    public void setMoxPhyrexianGuard(final Predicate<Mana> guard) {
+        this.moxPhyrexianGuard = guard;
+    }
+
+    private Iterable<ManaCostShard> moxSparePhyrexianPips(final Iterable<ManaCostShard> payable, final Mana mana,
+                                                          final byte outColor) {
+        int phyRank = Integer.MIN_VALUE;
+        int otherRank = Integer.MIN_VALUE;
+        for (final ManaCostShard s : payable) {
+            final int rank = getPayPriority(s, outColor);
+            if (s.isPhyrexian()) {
+                phyRank = Math.max(phyRank, rank);
+            } else {
+                otherRank = Math.max(otherRank, rank);
+            }
+        }
+        // only a click that would really take a pip over something else is a question
+        if (phyRank == Integer.MIN_VALUE || otherRank == Integer.MIN_VALUE || otherRank >= phyRank
+                || moxPhyrexianGuard.test(mana)) {
+            return payable;
+        }
+        final List<ManaCostShard> spared = Lists.newArrayList();
+        for (final ManaCostShard s : payable) {
+            if (!s.isPhyrexian()) {
+                spared.add(s);
+            }
+        }
+        return spared;
+    }
+
     public final ManaCostShard payManaViaConvoke(final byte color) {
         Predicate<ManaCostShard> predCanBePaid = ms -> !ms.isSnow() && !ms.isColorless() && ms.canBePaidWithManaOfColor(color);
         return tryPayMana(color, IterableUtil.filter(unpaidShards.keySet(), predCanBePaid), (byte)0xFF);
     }
 
+    // Moxgate: which of several equal-priority shards one unit of mana pays. Without it the tie goes
+    // to declaration order, so colorless mana paying Ulalek's {C/W}{C/U}{C/B}{C/R}{C/G} filled {C/B}
+    // before the only {B} source was reached, leaving {C/R} or {C/G} unpayable
+    // (br-20260906-ulalek-eldrazi-temple-restricted-mana). The AI mana solver sets this around one
+    // source's payment only: the shard it chose that source for, then the rest by fewest remaining
+    // sources. Null (every other caller, the manual pay window included) keeps the stock behaviour.
+    private List<ManaCostShard> moxShardTieBreak = null;
+
+    public void setMoxShardTieBreak(final List<ManaCostShard> order) {
+        this.moxShardTieBreak = order;
+    }
+
     public ManaCostShard getShardToPayByPriority(Iterable<ManaCostShard> payableShards, byte possibleUses) {
+        return getShardToPayByPriority(payableShards, possibleUses, null);
+    }
+
+    // Moxgate (br-20260930-xlsofq): when nobody installed a tie-break, a mana paid out of a player's POOL goes to the
+    // tied shard that the FEWEST of the colours the player can still get can pay. Leyline of the Guildpact costs
+    // {G/W}{G/U}{B/G}{R/G}; with U, B, R, G floating, a G spent first would land on {B/G} (declared before {G/W}) and strand
+    // {G/W}, which only G can pay. Scarcest-first spends the mana nothing else can pay where it is needed. Equally scarce
+    // shards keep the stock (declaration) order, so every cost without such a tie behaves exactly as upstream.
+    private ManaCostShard getShardToPayByPriority(Iterable<ManaCostShard> payableShards, byte possibleUses, ManaPool pool) {
         List<ManaCostShard> choice = Lists.newArrayList();
         int priority = Integer.MIN_VALUE;
         for (ManaCostShard toPay : payableShards) {
@@ -506,12 +595,45 @@ public class ManaCostBeingPaid {
         if (choice.isEmpty()) {
             return null;
         }
+        if (choice.size() > 1 && moxShardTieBreak != null) {
+            for (ManaCostShard preferred : moxShardTieBreak) {
+                if (choice.contains(preferred)) {
+                    return preferred;
+                }
+            }
+        } else if (choice.size() > 1 && pool != null) {
+            final byte available = pool.availableColors();
+            ManaCostShard scarcest = null;
+            int fewest = Integer.MAX_VALUE;
+            for (ManaCostShard candidate : choice) {
+                if (candidate == ManaCostShard.GENERIC || candidate == ManaCostShard.X) {
+                    continue;
+                }
+                int payers = 0;
+                for (byte color : MagicColor.WUBRGC) {
+                    if ((available & color) != 0 && candidate.canBePaidWithManaOfColor(color)) {
+                        payers++;
+                    }
+                }
+                if (payers < fewest) {
+                    fewest = payers;
+                    scarcest = candidate;
+                }
+            }
+            if (scarcest != null) {
+                return scarcest;
+            }
+        }
 
         return Iterables.getFirst(choice, null);
     }
 
     private ManaCostShard tryPayMana(final byte colorMask, Iterable<ManaCostShard> payableShards, byte possibleUses) {
-        ManaCostShard chosenShard = getShardToPayByPriority(payableShards, possibleUses);
+        return tryPayMana(colorMask, payableShards, possibleUses, null);
+    }
+
+    private ManaCostShard tryPayMana(final byte colorMask, Iterable<ManaCostShard> payableShards, byte possibleUses, ManaPool pool) {
+        ManaCostShard chosenShard = getShardToPayByPriority(payableShards, possibleUses, pool);
         if (chosenShard == null) {
             return null;
         }
@@ -585,7 +707,7 @@ public class ManaCostBeingPaid {
     public final void addManaCost(final ManaCost extra) {
         for (ManaCostShard shard : extra) {
             if (shard == ManaCostShard.X) {
-                cntX++;
+                cntX = Math.min(cntX + 1, forge.game.EngineLimits.COST_PIPS_PER_SHARD); // moxgate 0141
             } else {
                 increaseShard(shard, 1, false);
             }
@@ -593,12 +715,33 @@ public class ManaCostBeingPaid {
         increaseGenericMana(extra.getGenericCost());
     }
 
+    /**
+     * True when a mono-coloured {@code shard} that is NOT itself unpaid can still take a pip off
+     * an unpaid hybrid-family shard of that colour: a multicolour hybrid ({U/B}), a 2-generic hybrid
+     * ({2/W}), a colourless hybrid ({C/W}) or a Phyrexian pip ({U/P}). CR 601.2f lets a
+     * {U} reduction reduce a {U/B} pip; without this {@link #subtractManaCost} spent the pip on
+     * generic instead (or on nothing), so Aang's {W}{U}{B}{R}{G} reduction never freed
+     * Waterlogged Teachings. {@link #decreaseShard} already knows how to remove these.
+     */
+    private boolean canReduceNonGenericShard(final ManaCostShard shard) {
+        if (!shard.isMonoColor()) {
+            return false;
+        }
+        for (final ManaCostShard e : unpaidShards.keySet()) {
+            if (e != ManaCostShard.COLORED_X && e.isOfKind(shard.getShard())
+                    && (e.isMultiColor() || e.isOr2Generic() || e.isColorless() || e.isPhyrexian())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public final void subtractManaCost(final ManaCost subThisManaCost) {
         for (ManaCostShard shard : subThisManaCost) {
             if (shard == ManaCostShard.X) {
                 cntX--;
             }
-            else if (unpaidShards.containsKey(shard)) {
+            else if (unpaidShards.containsKey(shard) || canReduceNonGenericShard(shard)) {
                 decreaseShard(shard, 1);
             }
             else {
@@ -609,8 +752,50 @@ public class ManaCostBeingPaid {
     }
 
     /**
+     * Defensive copy of the unpaid shard keys, for DISPLAY ONLY.
+     *
+     * <p>Rendering a cost is a pure read that must ALWAYS produce a string. It is reached from
+     * {@code InputPayMana.updateMessage} -> {@code InputPayManaOfCostPayment.getMessage} while a
+     * payment can be landing on this same object from another thread (the moxgate host dispatches
+     * a player's pay-window click on its own per-controller lane, and its headless
+     * {@code invokeInEdtLater} runs the GUI callback INLINE on the game thread). {@code
+     * unpaidShards} is a plain {@link java.util.HashMap}, so that read-during-mutation is
+     * unsynchronized: it can hand back a null element or throw
+     * {@link ConcurrentModificationException}. The old body was
+     * {@code Lists.newArrayList(unpaidShards.keySet())} followed by {@code Collections.sort},
+     * and a single null made the sort's {@code compareTo} throw NPE.
+     *
+     * <p>That NPE was not contained. It unwound out of {@code updateMessage} through
+     * {@code InputSyncronizedBase.showAndWait} and {@code Match.startGame}, killing the game
+     * thread mid-cast: the player's game ended with an error and the in-flight spell was lost.
+     * Same shape as patches 0011/0012 (a trace-log call aborting the input lifecycle), so it gets
+     * the same invariant: a DISPLAY path may never abort engine control flow.
+     *
+     * <p>Growing the list element-by-element also avoids {@code ArrayList(Collection)}'s
+     * size()-then-fill, which can leave trailing nulls when the source shrinks underneath it.
+     * Retried a couple of times so an ordinary interleaving still renders the true cost; the
+     * empty fallback only ever costs one stale frame, which the next state change replaces.
+     */
+    private List<ManaCostShard> snapshotShardsForDisplay() {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            final List<ManaCostShard> out = Lists.newArrayList();
+            try {
+                for (ManaCostShard shard : unpaidShards.keySet()) {
+                    if (shard != null) {
+                        out.add(shard);
+                    }
+                }
+                return out;
+            } catch (ConcurrentModificationException mutatedWhileRendering) {
+                // A payment landed mid-copy. Retry: the cost is still perfectly renderable.
+            }
+        }
+        return Lists.newArrayList();
+    }
+
+    /**
      * To string.
-     * 
+     *
      * @param addX
      *            the add x
      * @return the string
@@ -627,7 +812,7 @@ public class ManaCostBeingPaid {
         }
 
         int nGeneric = getGenericManaAmount();
-        List<ManaCostShard> shards = Lists.newArrayList(unpaidShards.keySet());
+        List<ManaCostShard> shards = snapshotShardsForDisplay();
 
         if (nGeneric > 0) {
             if (nGeneric <= 20) {
@@ -649,7 +834,13 @@ public class ManaCostBeingPaid {
             }
             
             final String str = shard.toString();
-            final int count = unpaidShards.get(shard).totalCount;
+            // Re-read defensively: the shard came from a snapshot, so a payment landing in
+            // between can have retired it already and get() would hand back null. Skipping a
+            // just-paid shard renders the cost the player is actually still on the hook for;
+            // dereferencing it would throw and take the game thread down (see
+            // snapshotShardsForDisplay).
+            final ShardCount sc = unpaidShards.get(shard);
+            final int count = sc == null ? 0 : sc.totalCount;
             for (int i = 0; i < count; i++) {
                 sb.append(str);
             }
