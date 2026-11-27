@@ -250,14 +250,18 @@ public class CardDamageHistory {
         damageDoneThisTurn.add(dmg);
         target.receiveDamage(dmg);
 
-        sourceLKI.getGame().addGlobalDamageHistory(this, dmg, sourceLKI.isLKI() ? sourceLKI : CardCopyService.getLKICopy(sourceLKI, lkiCache), CardCopyService.getLKICopy(target, lkiCache));
+        // moxgate 0106: the look-back copies of source and target are shared per card past a small per-turn budget (Game.damageSourceCopy)
+        final forge.game.Game game = sourceLKI.getGame();
+        game.addGlobalDamageHistory(this, dmg,
+                game.damageSourceCopy(sourceLKI, () -> sourceLKI.isLKI() ? sourceLKI : CardCopyService.getLKICopy(sourceLKI, lkiCache)),
+                game.damageTargetCopy(target, () -> CardCopyService.getLKICopy(target, lkiCache)));
     }
 
     public int getDamageDoneThisTurn(Boolean isCombat, boolean anyIsEnough, String validSourceCard, String validTargetEntity, Card source, Player sourceController, CardTraitBase ctb) {
         return getDamageDoneThisTurn(isCombat, anyIsEnough, false, validSourceCard, validTargetEntity, source, sourceController, ctb);
     }
     public int getDamageDoneThisTurn(Boolean isCombat, boolean anyIsEnough, boolean times, String validSourceCard, String validTargetEntity, Card source, Player sourceController, CardTraitBase ctb) {
-        int sum = 0;
+        long sum = 0; // moxgate patch 0106: long accumulator, saturated on return
         for (Pair<Integer, Boolean> damage : damageDoneThisTurn) {
             Pair<Card, GameEntity> sourceToTarget = sourceController.getGame().getDamageLKI(damage);
 
@@ -277,7 +281,7 @@ public class CardDamageHistory {
                 break;
             }
         }
-        return sum;
+        return forge.util.Aggregates.saturate(sum);
     }
 
     public List<Pair<Integer, Boolean>> getAllDmgInstances() {

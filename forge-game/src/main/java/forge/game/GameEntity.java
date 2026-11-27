@@ -378,7 +378,8 @@ public abstract class GameEntity implements GameObject, IIdentifiable {
         return getAssignedDamage(isCombat, source, false);
     }
     public final int getAssignedDamage(Boolean isCombat, final Card source, final boolean lastTurn) {
-        int num = 0;
+        // moxgate patch 0106: long accumulator, saturated (a billion-damage turn wrapped this negative)
+        long num = 0;
         for (Pair<Integer, Boolean> dmg : (lastTurn ? damageReceivedLastTurn : damageReceivedThisTurn)) {
             if (isCombat != null && dmg.getRight() != isCombat) {
                 continue;
@@ -388,7 +389,7 @@ public abstract class GameEntity implements GameObject, IIdentifiable {
             }
             num += dmg.getLeft();
         }
-        return num;
+        return forge.util.Aggregates.saturate(num);
     }
 
     @Override

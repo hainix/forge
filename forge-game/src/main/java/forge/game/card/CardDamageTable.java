@@ -17,6 +17,7 @@ import forge.game.player.Player;
 import forge.game.player.PlayerCollection;
 import forge.game.spellability.SpellAbility;
 import forge.game.trigger.TriggerType;
+import forge.util.Aggregates;
 
 import java.util.Map;
 import java.util.Map.Entry;
@@ -35,10 +36,7 @@ public class CardDamageTable extends ForwardingTable<Card, GameEntity, Integer> 
 
     public void triggerPreventDamage(boolean isCombat) {
         for (Map.Entry<GameEntity, Map<Card, Integer>> e : columnMap().entrySet()) {
-            int sum = 0;
-            for (final int i : e.getValue().values()) {
-                sum += i;
-            }
+            final int sum = Aggregates.sum(e.getValue().values()); // moxgate patch 0106: saturating
             if (sum > 0) {
                 final GameEntity ge = e.getKey();
                 final Map<AbilityKey, Object> runParams = AbilityKey.newMap();
@@ -60,10 +58,7 @@ public class CardDamageTable extends ForwardingTable<Card, GameEntity, Integer> 
         // Source -> Targets
         for (Map.Entry<Card, Map<GameEntity, Integer>> e : rowMap().entrySet()) {
             final Card sourceLKI = e.getKey();
-            int sum = 0;
-            for (final Integer i : e.getValue().values()) {
-                sum += i;
-            }
+            final int sum = Aggregates.sum(e.getValue().values()); // moxgate patch 0106: saturating
             if (sum > 0) {
                 final Map<AbilityKey, Object> runParams = AbilityKey.newMap();
                 runParams.put(AbilityKey.DamageSource, sourceLKI);
@@ -76,13 +71,14 @@ public class CardDamageTable extends ForwardingTable<Card, GameEntity, Integer> 
 
         // Targets -> Source
         for (Map.Entry<GameEntity, Map<Card, Integer>> e : columnMap().entrySet()) {
-            int sum = 0;
+            long total = 0; // moxgate patch 0106: long accumulator, saturated below
             // controller list
             PlayerCollection controllers = new PlayerCollection();
             for (Entry<Card, Integer> ec : e.getValue().entrySet()) {
-                sum += ec.getValue();
+                total += ec.getValue();
                 controllers.add(ec.getKey().getController());
             }
+            final int sum = Aggregates.saturate(total);
             if (sum > 0) {
                 final GameEntity ge = e.getKey();
                 final Map<AbilityKey, Object> runParams = AbilityKey.newMap();
@@ -115,10 +111,7 @@ public class CardDamageTable extends ForwardingTable<Card, GameEntity, Integer> 
 
         CardCollection damagedList = new CardCollection();
         for (Entry<Card, Integer> damaged : lethalDamage.entrySet()) {
-            int sum = 0;
-            for (Integer i : this.column(damaged.getKey()).values()) {
-                sum += i;
-            }
+            final int sum = Aggregates.sum(this.column(damaged.getKey()).values()); // moxgate patch 0106: saturating
             if (sum == 0) {
                 continue;
             }
@@ -127,7 +120,13 @@ public class CardDamageTable extends ForwardingTable<Card, GameEntity, Integer> 
 
             // also update the DamageHistory, but overwrite previous excess outcomes
             // because Rith, Liberated Primeval cares about who controlled it at this moment
-            lkiCache.get(damaged.getKey().getId()).setHasBeenDealtExcessDamageThisTurn(excess > 0);
+            // moxgate 0106: past the per-turn copy budget the damage history shares the card's newest look-back copy and
+            // lkiCache holds none, so take the shared one (this call makes a copy only while the budget still allows it)
+            Card lki = lkiCache.get(damaged.getKey().getId());
+            if (lki == null) {
+                lki = (Card) game.damageTargetCopy(damaged.getKey(), () -> CardCopyService.getLKICopy(damaged.getKey(), lkiCache));
+            }
+            lki.setHasBeenDealtExcessDamageThisTurn(excess > 0);
 
             if (excess <= 0) {
                 continue;
@@ -168,7 +167,8 @@ public class CardDamageTable extends ForwardingTable<Card, GameEntity, Integer> 
     @Override
     public Integer put(Card rowKey, GameEntity columnKey, Integer value) {
         Integer old = contains(rowKey, columnKey) ? get(rowKey, columnKey) : 0;
-        return dataMap.put(rowKey, columnKey, value + old);
+        // moxgate patch 0106: saturate (two 1.5e9 hits from one source wrapped negative)
+        return dataMap.put(rowKey, columnKey, Aggregates.addSaturated(value, old));
     }
 
     @Override
@@ -177,11 +177,7 @@ public class CardDamageTable extends ForwardingTable<Card, GameEntity, Integer> 
     }
 
     public int totalAmount() {
-        int result = 0;
-        for (int i : values()) {
-            result += i;
-        }
-        return result;
+        return Aggregates.sum(values()); // moxgate patch 0106: saturating
     }
 
     public CardDamageTable filteredMap(String validSource, String validTarget, Card host, CardTraitBase sa) {

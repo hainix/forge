@@ -90,24 +90,44 @@ public class Aggregates {
         return result;
     }
 
+    // moxgate patch 0106 (br-20261101-o671dn): sums accumulate in a long and clamp to the int range, so a
+    // pile of billion-sized terms saturates at Integer.MAX_VALUE instead of wrapping negative (which turned
+    // "damage dealt to opponents this turn" and every Count$ sum built on this into garbage). A long cannot
+    // overflow before 2^32 terms.
     public static final <T> int sum(final Iterable<T> source, final Function<T, Integer> valueAccessor) {
-        int result = 0;
+        long result = 0;
         if (source != null) {
             for (final T c : source) {
                 result += valueAccessor.apply(c);
             }
         }
-        return result;
+        return saturate(result);
     }
 
     public static int sum(final Iterable<Integer> source) {
-        int result = 0;
+        long result = 0;
         if(source != null) {
             for(final Integer value : source) {
                 result += value;
             }
         }
-        return result;
+        return saturate(result);
+    }
+
+    /** moxgate patch 0106: clamp a long to the int range (the saturation idiom of patches 0040 / 0053). */
+    public static int saturate(final long total) {
+        if (total > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (total < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) total;
+    }
+
+    /** moxgate patch 0106: {@code a + b} clamped to the int range instead of wrapping. */
+    public static int addSaturated(final int a, final int b) {
+        return saturate((long) a + b);
     }
 
     public static final <T> T random(final T[] source) {
@@ -189,7 +209,7 @@ public class Aggregates {
     }
 
     public static int randomInt(int min, int max) {
-        return MyRandom.getRandom().nextInt(max - min + 1) + min;
+        return MyRandom.nextIntBetween(min, max);
     }
 
     public static final <K, U> Iterable<U> uniqueByLast(final Iterable<U> source, final Function<U, K> fnUniqueKey) { // this might be exotic
