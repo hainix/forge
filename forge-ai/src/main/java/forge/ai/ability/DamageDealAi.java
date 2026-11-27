@@ -62,7 +62,9 @@ public class DamageDealAi extends DamageAiBase {
                         break;
                     }
                 }
-                for (; energy > 0; energy--) {
+                // moxgate 0145: energy is a game number (up to 2^31) and each pass is a full targeting choice; try the largest
+                // amounts first, at most the repeat limit of them (the first that kills answers, and none at the top means none below)
+                for (int passes = 0; energy > 0 && passes < forge.game.EngineLimits.REPEATS_PER_EFFECT; energy--, passes++) {
                     if (damageTargetAI(ai, sa, energy, false)) {
                         dmg = ComputerUtilCombat.getEnoughDamageToKill(sa.getTargetCard(), energy, source, false, false);
                         if (dmg > energy || dmg < 1) {
@@ -212,7 +214,8 @@ public class DamageDealAi extends DamageAiBase {
 
         if (sourceName.equals("Sorin, Grim Nemesis")) {
             int loyalty = source.getCounters(CounterEnumType.LOYALTY);
-            for (; loyalty > 0; loyalty--) {
+            // moxgate 0145: loyalty is a game number (up to 2^31) and each pass is a full targeting choice: see the energy loop above
+            for (int passes = 0; loyalty > 0 && passes < forge.game.EngineLimits.REPEATS_PER_EFFECT; loyalty--, passes++) {
                 if (damageTargetAI(ai, sa, loyalty, false)) {
                     dmg = ComputerUtilCombat.getEnoughDamageToKill(sa.getTargetCard(), loyalty, source, false, false);
                     if (dmg > loyalty || dmg < 1) {

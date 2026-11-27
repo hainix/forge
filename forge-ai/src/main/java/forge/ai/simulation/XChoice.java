@@ -303,7 +303,22 @@ public final class XChoice {
                 sa.getHostCard(), sa);
         int bestX = 0;
         int bestNet = 0;
-        for (int x = 1; x <= max; x++) {
+        // moxgate 0145: max is a game number (a loyalty or counter total, up to 2^31) and each X weighs the whole board. What an X
+        // kills only changes at a creature's toughness, and only a strictly better net is kept, so the first X of each run is the
+        // only one that can win: X = 1 and every toughness up to max, in order. Identical to trying every X from 1 to max.
+        final java.util.TreeSet<Integer> candidates = new java.util.TreeSet<>();
+        if (max >= 1) {
+            candidates.add(1);
+        }
+        for (final Card c : hit) {
+            if (c.isCreature() && !c.hasKeyword(Keyword.INDESTRUCTIBLE)) {
+                final int need = toKill(c);
+                if (need >= 1 && need <= max) {
+                    candidates.add(need);
+                }
+            }
+        }
+        for (final int x : candidates) {
             int theirs = 0;
             int mine = 0;
             for (final Card c : hit) {

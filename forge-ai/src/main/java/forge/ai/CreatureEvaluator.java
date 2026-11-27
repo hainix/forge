@@ -314,11 +314,14 @@ public class CreatureEvaluator implements Function<Card, Integer> {
                     int pumpedPower = initPower;
                     int energy = sa.getHostCard().getController().getCounters(CounterEnumType.ENERGY);
                     if (energy > 0) {
-                        int numActivations = energy / 3;
+                        // moxgate 0145: energy is a game number (up to 2^31): at most 31 doublings matter (an int saturates), and
+                        // the bonus is held far above any evaluation so adding it to the creature's value cannot wrap.
+                        int numActivations = Math.min(energy / 3, 31);
                         for (int i = 0; i < numActivations; i++) {
-                            pumpedPower *= 2;
+                            pumpedPower = forge.game.EngineLimits.saturatingTimes(pumpedPower, 2);
                         }
-                        return (pumpedPower - initPower) * 15;
+                        final long bonus = ((long) pumpedPower - initPower) * 15;
+                        return (int) Math.max(Math.min(bonus, 100_000_000L), Integer.MIN_VALUE);
                     }
                 }
             }

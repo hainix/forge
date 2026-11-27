@@ -670,7 +670,9 @@ public class PumpAi extends PumpAiBase {
                 }
             }
             int minus = 0;
-            for (; energy > 0; energy--) {
+            // moxgate 0145: energy is a game number (up to 2^31) and each pass is a full targeting choice: at most the repeat limit
+            // of the largest amounts are tried (the first that works answers, and none at the top means none below)
+            for (int passes = 0; energy > 0 && passes < forge.game.EngineLimits.REPEATS_PER_EFFECT; energy--, passes++) {
                 if (pumpTgtAI(ai, sa, -energy, -energy, false, true)) {
                     minus = sa.getTargetCard().getNetToughness();
                     if (minus > energy || minus < 1) {

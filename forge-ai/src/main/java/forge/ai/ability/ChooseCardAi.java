@@ -85,7 +85,13 @@ public class ChooseCardAi extends SpellAbilityAi {
             });
             return !choices.isEmpty();
         } else if (aiLogic.equals("Ashiok")) {
-            final int loyalty = host.getCounters(CounterEnumType.LOYALTY) - 1;
+            // moxgate 0145: loyalty is a game number (up to 2^31) and each X filters the whole zone. "Creature.cmcEQX" matches nothing
+            // above the biggest mana value in the zone, so the first X (counting down) that matches is the same from there.
+            int reach = 0;
+            for (final Card c : game.getCardsIn(choiceZone)) {
+                reach = Math.max(reach, c.getCMC());
+            }
+            final int loyalty = Math.min(host.getCounters(CounterEnumType.LOYALTY) - 1, reach);
             for (int i = loyalty; i >= 0; i--) {
                 sa.setXManaCostPaid(i);
                 choices = game.getCardsIn(choiceZone);

@@ -57,11 +57,21 @@ public class  DamageAllAi extends SpellAbilityAi {
                 best_x = bestOpp.getLife();
             } else {
                 // see if it's possible to get value from killing off creatures
-                for (int i = 0; i <= x; i++) {
+                // moxgate 0145: x can be a number the game produced (a loyalty or counter total, up to 2^31). Every X up to the
+                // repeat limit is weighed as before; a larger one is weighed once, at x itself (more damage kills at least as much).
+                final int top = Math.min(x, forge.game.EngineLimits.REPEATS_PER_EFFECT);
+                for (int i = 0; i <= top; i++) {
                     final int value = evaluateDamageAll(ai, sa, source, i);
                     if (value > best) {
                         best = value;
                         best_x = i;
+                    }
+                }
+                if (x > top) {
+                    final int value = evaluateDamageAll(ai, sa, source, x);
+                    if (value > best) {
+                        best = value;
+                        best_x = x;
                     }
                 }
             }
@@ -83,19 +93,55 @@ public class  DamageAllAi extends SpellAbilityAi {
         int aiLife = ai.getLife();
         Player bestOpp = null; // default opponent, if all else fails
 
-        for (int dmg = 1; dmg <= x; dmg++) {
+        // moxgate 0145: x is the spell's damage, a number the game produced (up to 2^31). Damage up to the repeat limit is
+        // tried one point at a time, exactly as before. Past it the answer is read at ONE damage: predicted damage never
+        // shrinks as the amount grows, so what the loop ends with is whoever dies at the largest damage that still spares
+        // the AI, and that damage is found by halving, not by counting.
+        final int linear = Math.min(x, forge.game.EngineLimits.REPEATS_PER_EFFECT);
+        for (int dmg = 1; dmg <= linear; dmg++) {
             // Don't kill yourself in the process
-            if (validP.equals("Player") && aiLife <= ComputerUtilCombat.predictDamageTo(ai, dmg, source, false)) {
-                break;
+            if (killsAiAt(ai, validP, aiLife, dmg, source)) {
+                return bestOpp;
             }
-            for (Player opp : ai.getOpponents()) {
-                if ((validP.equals("Player") || validP.contains("Opponent"))
-                        && (opp.getLife() <= ComputerUtilCombat.predictDamageTo(opp, dmg, source, false))) {
-                    bestOpp = opp;
+            bestOpp = lastOppKilledAt(ai, validP, dmg, source, bestOpp);
+        }
+        if (x > linear) {
+            if (killsAiAt(ai, validP, aiLife, linear + 1, source)) {
+                return bestOpp;
+            }
+            int spared = linear + 1; // the largest damage in (linear, x] that does not kill the AI
+            if (!killsAiAt(ai, validP, aiLife, x, source)) {
+                spared = x;
+            } else {
+                int kills = x;
+                while (kills - spared > 1) {
+                    final int mid = spared + (kills - spared) / 2;
+                    if (killsAiAt(ai, validP, aiLife, mid, source)) {
+                        kills = mid;
+                    } else {
+                        spared = mid;
+                    }
                 }
             }
+            bestOpp = lastOppKilledAt(ai, validP, spared, source, bestOpp);
         }
 
+        return bestOpp;
+    }
+
+    // moxgate 0145: the two tests of determineOppToKill's loop body, as they were.
+    private static boolean killsAiAt(final Player ai, final String validP, final int aiLife, final int dmg, final Card source) {
+        return validP.equals("Player") && aiLife <= ComputerUtilCombat.predictDamageTo(ai, dmg, source, false);
+    }
+
+    private static Player lastOppKilledAt(final Player ai, final String validP, final int dmg, final Card source, final Player bestSoFar) {
+        Player bestOpp = bestSoFar;
+        for (Player opp : ai.getOpponents()) {
+            if ((validP.equals("Player") || validP.contains("Opponent"))
+                    && (opp.getLife() <= ComputerUtilCombat.predictDamageTo(opp, dmg, source, false))) {
+                bestOpp = opp;
+            }
+        }
         return bestOpp;
     }
 
