@@ -264,15 +264,22 @@ public class CountersPutEffect extends SpellAbilityEffect {
                 return;
             }
             Map<Object, Integer> randomMap = Maps.newHashMap();
-            for (int i = 0; i < counterRemain; i++) {
+            // moxgate 0141: the first EngineLimits.COUNTER_TRIGGERS_PER_EVENT counters are placed one by one at random exactly as before; a
+            // total past it (it reaches 2^31) is split evenly over the targets in ONE addCounter each, its remainder (fewer counters than
+            // targets) placed one by one at random. With that many counters a random split is even anyway; the per-counter placement and
+            // map update were work per unit of an Amount the game produced.
+            final int oneByOne = forge.game.EngineLimits.counterTriggers(counterRemain);
+            final int evenShare = counterRemain > oneByOne && !targets.isEmpty() ? (counterRemain - oneByOne) / targets.size() : 0;
+            final int leftover = counterRemain > oneByOne ? counterRemain - oneByOne - evenShare * targets.size() : 0;
+            for (int i = 0; i < oneByOne + leftover; i++) {
                 Card found = Aggregates.random(targets);
                 found.addCounter(counterType, 1, placer, table);
-                if (randomMap.containsKey(found)) {
-                    int oN = randomMap.get(found);
-                    int nN = oN + 1;
-                    randomMap.replace(found, oN, nN);
-                } else {
-                    randomMap.put(found, 1);
+                randomMap.merge(found, 1, forge.game.EngineLimits::saturatingPlus);
+            }
+            if (evenShare > 0) {
+                for (final Card c : targets) {
+                    c.addCounter(counterType, evenShare, placer, table);
+                    randomMap.merge(c, evenShare, forge.game.EngineLimits::saturatingPlus);
                 }
             }
             game.fireEvent(new GameEventRandomLog(logOutput(randomMap, card)));
@@ -499,17 +506,20 @@ public class CountersPutEffect extends SpellAbilityEffect {
 
                         // double freeze tracker, so it doesn't update view
                         game.getTracker().freeze();
+                        boolean abort;
+                        try { // moxgate 0107: exception-safe freeze bracket (a leaked freeze blanks every new card view)
+                            CardCollection preList = new CardCollection(noTributeLKI);
+                            game.getAction().checkStaticAbilities(false, Sets.newHashSet(noTributeLKI), preList);
 
-                        CardCollection preList = new CardCollection(noTributeLKI);
-                        game.getAction().checkStaticAbilities(false, Sets.newHashSet(noTributeLKI), preList);
+                            abort = !noTributeLKI.canReceiveCounters(counterType);
 
-                        boolean abort = !noTributeLKI.canReceiveCounters(counterType);
-
-                        game.getAction().checkStaticAbilities(false);
-                        // clear delayed changes, this check should not have updated the view
-                        game.getTracker().clearDelayed();
-                        // need to unfreeze tracker
-                        game.getTracker().unfreeze();
+                            game.getAction().checkStaticAbilities(false);
+                            // clear delayed changes, this check should not have updated the view
+                            game.getTracker().clearDelayed();
+                        } finally {
+                            // need to unfreeze tracker
+                            game.getTracker().unfreeze();
+                        }
 
                         // check if it can receive the Tribute
                         if (abort) {
@@ -583,7 +593,13 @@ public class CountersPutEffect extends SpellAbilityEffect {
 
         Player placer = activator;
         if (sa.hasParam("Placer")) {
-            placer = AbilityUtils.getDefinedPlayers(card, sa.getParam("Placer"), sa).get(0);
+            // moxgate: empty when a target-derived Placer$ has no target (see CountersPutAllEffect); nobody puts
+            // the counters, so there is nothing to resolve (br-20261103-lllyem).
+            final List<Player> placers = AbilityUtils.getDefinedPlayers(card, sa.getParam("Placer"), sa);
+            if (placers.isEmpty()) {
+                return;
+            }
+            placer = placers.get(0);
         }
 
         SpellAbility cause = sa;
@@ -676,12 +692,17 @@ public class CountersPutEffect extends SpellAbilityEffect {
             delTrig.append("next end step");
         }
 
-        String trigSA = new StringBuilder(
-                "DB$ RemoveCounter | Defined$ DelayTriggerRemembered | CounterNum$ 1 | CounterType$ ").append(ct)
-                        .toString();
-
         // these trigger are one per counter
-        for (int i = 0; i < added; i++) {
+        // moxgate 0141: one per counter up to EngineLimits.COUNTER_TRIGGERS_PER_EVENT counters (a normal put is exactly as before); the counters past it
+        // come off in ONE more trigger that removes them all (the parse + ability + copy per counter was unbounded: Bounty of the Hunt,
+        // Shambling Swarm at 2^31 counters), so every counter still comes off at the same step
+        final int single = forge.game.EngineLimits.counterTriggers(added);
+        final int triggers = added > single ? single + 1 : single;
+        for (int i = 0; i < triggers; i++) {
+            final int removes = i < single ? 1 : added - single;
+            final String trigSA = new StringBuilder(
+                    "DB$ RemoveCounter | Defined$ DelayTriggerRemembered | CounterNum$ ").append(removes)
+                            .append(" | CounterType$ ").append(ct).toString();
             final Trigger trig = TriggerHandler.parseTrigger(delTrig.toString(), host, intrinsic);
             trig.addRemembered(tgt);
 

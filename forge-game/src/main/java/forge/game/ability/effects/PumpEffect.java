@@ -296,8 +296,15 @@ public class PumpEffect extends SpellAbilityEffect {
             keywords.addAll(Arrays.asList(sa.getParam("KW").split(" & ")));
         } else if (sa.hasParam("KWChoice")) {
             List<String> options = Arrays.asList(sa.getParam("KWChoice").split(","));
+            // moxgate: tgtCards here is only the dialog's CONTEXT card, and it can legally be
+            // empty — Linvala, Shield of Sea Gate's "Sac<1/NICKNAME>: creatures you control gain
+            // hexproof or indestructible" reaches this with zero creatures when she was the last
+            // one (the sacrifice is the cost). The choice itself is unconditional on the printed
+            // card, so fall back to the host as the display card instead of throwing
+            // IndexOutOfBounds and killing the game thread.
             String chosen = activator.getController().chooseKeywordForPump(options, sa,
-                    Localizer.getInstance().getMessage("lblChooseKeyword"), tgtCards.get(0));
+                    Localizer.getInstance().getMessage("lblChooseKeyword"),
+                    tgtCards.isEmpty() ? host : tgtCards.get(0));
             keywords.add(chosen);
         }
         

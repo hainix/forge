@@ -71,7 +71,14 @@ public class CountersPutAllEffect extends SpellAbilityEffect  {
             } else if (pstr.equals("Owner")) {
                 placerPerCard = "Owner";
             } else {
-                placer = AbilityUtils.getDefinedPlayers(host, pstr, sa).get(0);
+                // moxgate: a target-derived Placer$ (ThisTargetedPlayer, TargetedPlayer ...) defines nobody when
+                // the chosen mode carries no target of its own; CR 608.2b, nobody puts the counters, so do nothing
+                // instead of throwing IndexOutOfBounds and killing the game thread (br-20261103-lllyem).
+                final forge.game.player.PlayerCollection placers = AbilityUtils.getDefinedPlayers(host, pstr, sa);
+                if (placers.isEmpty()) {
+                    return;
+                }
+                placer = placers.get(0);
             }
         }
 

@@ -25,7 +25,12 @@ public class ControlPlayerEffect extends SpellAbilityEffect {
     @SuppressWarnings("serial")
     @Override
     public void resolve(SpellAbility sa) {
-        final Player controller = AbilityUtils.getDefinedPlayers(sa.getHostCard(), sa.getParam("Controller"), sa).get(0);
+        // moxgate: an empty Controller$ (target-derived, no target) controls nobody; nothing to do (br-20261103-lllyem).
+        final List<Player> controllers = AbilityUtils.getDefinedPlayers(sa.getHostCard(), sa.getParam("Controller"), sa);
+        if (controllers.isEmpty()) {
+            return;
+        }
+        final Player controller = controllers.get(0);
         final Game game = controller.getGame();
         final boolean combat = sa.hasParam("Combat");
 

@@ -43,8 +43,13 @@ public class AssignGroupEffect extends SpellAbilityEffect {
 
         Player chooser = sa.getActivatingPlayer();
         if (sa.hasParam("Chooser")) {
-            final String choose = sa.getParam("Chooser");
-            chooser = AbilityUtils.getDefinedPlayers(host, choose, sa).get(0);
+            // moxgate: a target/remembered-derived Chooser$ defines nobody when its source is empty (a chosen mode with no
+            // target of its own, br-20261103-lllyem); CR 608.2b, nothing to choose, so resolve to nothing instead of throwing.
+            final List<Player> choosers = AbilityUtils.getDefinedPlayers(host, sa.getParam("Chooser"), sa);
+            if (choosers.isEmpty()) {
+                return;
+            }
+            chooser = choosers.get(0);
         }
 
         Multimap<SpellAbility, GameObject> result = ArrayListMultimap.create();

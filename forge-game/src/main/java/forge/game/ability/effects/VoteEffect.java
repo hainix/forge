@@ -29,6 +29,30 @@ import forge.util.Localizer;
 
 public class VoteEffect extends SpellAbilityEffect {
 
+    // moxgate: a mode-vote option (Choices$) is a SpellAbility, and SpellAbility.toString()
+    // walks the WHOLE SubAbility chain - Truth or Consequences option "Truth"
+    // (DBDraw -> DBChoose -> DBDamage, where DBChoose is ALSO the second option) rendered
+    // as "Truth Consequences" in the vote question, the notify frame and the vote log
+    // (br-20260830-2iawoa). The node OWN description is the mode printed name; every
+    // non-SpellAbility option keeps its existing rendering.
+    private static String voteOptionLabel(final Object o) {
+        if (o instanceof SpellAbility) {
+            final String d = ((SpellAbility) o).getDescription();
+            if (d != null && !d.isEmpty()) {
+                return d;
+            }
+        }
+        return String.valueOf(o);
+    }
+
+    private static List<String> voteOptionLabels(final Collection<?> options) {
+        final List<String> out = Lists.newArrayList();
+        for (final Object o : options) {
+            out.add(voteOptionLabel(o));
+        }
+        return out;
+    }
+
     /* (non-Javadoc)
      * @see forge.card.abilityfactory.SpellEffect#getStackDescription(java.util.Map, forge.card.spellability.SpellAbility)
      */
@@ -37,7 +61,7 @@ public class VoteEffect extends SpellAbilityEffect {
         final StringBuilder sb = new StringBuilder();
         sb.append(Lang.joinHomogenous(getDefinedPlayersOrTargeted(sa))).append(" vote ");
         if (sa.hasParam("Choices")) {
-            sb.append("for ").append(StringUtils.join(sa.getAdditionalAbilityList("Choices"), " or "));
+            sb.append("for ").append(StringUtils.join(voteOptionLabels(sa.getAdditionalAbilityList("Choices")), " or "));
         } else if (sa.hasParam("VoteMessage")) {
             sb.append(sa.getParam("VoteMessage"));
         }
@@ -106,13 +130,13 @@ public class VoteEffect extends SpellAbilityEffect {
                 if (result != null) {
                     votes.put(result, p);
                     if (!secret) {
-                        game.getAction().notifyOfValue(sa, p, result + "\r\n" +
+                        game.getAction().notifyOfValue(sa, p, voteOptionLabel(result) + "\r\n" +
                                 Localizer.getInstance().getMessage("lblCurrentVote") + ":" + votes, p);
                     }
                     if (record.length() > 0) {
                         record.append("\r\n");
                     }
-                    record.append(p).append(" ").append(Localizer.getInstance().getMessage("lblVotedFor", result));
+                    record.append(p).append(" ").append(Localizer.getInstance().getMessage("lblVotedFor", voteOptionLabel(result)));
                 }
             }
         }
