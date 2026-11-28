@@ -36,6 +36,7 @@ import forge.game.zone.ZoneType;
 import forge.util.CardTranslation;
 import forge.util.ITranslatable;
 import forge.util.Lang;
+import java.util.concurrent.atomic.AtomicInteger;
 import forge.util.TextUtil;
 
 import org.apache.commons.lang3.Strings;
@@ -53,16 +54,50 @@ import java.util.function.Predicate;
  * @version $Id$
  */
 public abstract class Trigger extends TriggerReplacementBase {
-    private static int maxId = 0;
-    private static int nextId() { return ++maxId; }
+    // Moxgate: was `private static int maxId = 0` with `++maxId`, and resetIDs() rewound it to
+    // 50000. BOTH halves of that are wrong in a host that runs many games in ONE JVM.
+    //
+    // The rewind: resetIDs() is called from Match.prepareAllZones (every match start) and from
+    // RestartGameEffect (a player casting Karn Liberated). Either one rewound the counter for
+    // EVERY game already running in the process. A permanent reaching the battlefield after a
+    // rewind is minted an id out of the rewound range -- which is exactly the range a game that
+    // has been running a while is still using -- and TriggerHandler.isTriggerActive drops any
+    // trigger whose id is already held by an active one. Silently: no log row, no error. That
+    // trigger is then dead for the rest of the game, while its SIBLINGS on the same card keep
+    // working, because the collision is per-trigger and not per-card. Reported three times as
+    // "my trigger never fired" (br-20260820-nghathrod-end-step-silent,
+    // -sheoldred-own-upkeep-half-silent, -wilderness-reclamation-no-untap).
+    //
+    // The REWIND is the whole bug. ++maxId is also a read-modify-write on a static shared by
+    // every game thread, but be precise about what that race can and cannot do: a lost update
+    // hands the same id to two DIFFERENT games, and the collision check above is per-game, so
+    // those two never meet. A thread always observes its own writes, and one game is minted by
+    // one thread, so a game's own id sequence is strictly increasing either way. The race cannot
+    // produce a within-game duplicate. AtomicInteger is kept as hygiene -- a bare ++ on a shared
+    // static is a real data race and the next reader should not have to re-derive that it is
+    // harmless -- NOT because it was part of the reported failure.
+    //
+    // Monotonic is the fix. Ids only need to be unique among the ACTIVE triggers of
+    // one game, and a never-rewound counter gives that for free. Integer wrap is deliberately
+    // fine: after ~2^31 ids the counter resumes at MIN_VALUE and keeps climbing, and any single
+    // game's active triggers hold a narrow band of recently minted ids, so a wrapped id lands
+    // billions away from anything live. It is the rewind to a FIXED value that lands back inside
+    // a running game's band, which is the whole bug.
+    private static final AtomicInteger maxId = new AtomicInteger(0);
+    private static int nextId() { return maxId.incrementAndGet(); }
 
     /**
      * <p>
      * resetIDs.
      * </p>
+     *
+     * Moxgate: deliberately a NO-OP, kept so the two upstream call sites still compile.
+     * Rewinding a process-global counter is only safe when the process runs one game at a time,
+     * which was true for desktop Forge and is not true here. Both callers (Match.prepareAllZones,
+     * RestartGameEffect) are starting a game whose triggers are all built fresh, so they need
+     * unique ids, not low ones -- the monotonic counter already gives them that.
      */
     public static void resetIDs() {
-        Trigger.maxId = 50000;
     }
 
     /** The ID. */
