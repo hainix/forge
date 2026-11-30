@@ -213,6 +213,11 @@ public class DigAi extends SpellAbilityAi {
             return true;
         }
 
+        // moxgate 0147: "you may put it into your graveyard" (Nylea, Kellan): the same call as a scry or surveil
+        if (sa.hasParam("DestZone2Optional") && "Graveyard".equals(sa.getParam("DestinationZone2"))) {
+            return ComputerUtil.scryWillMoveCardToBottomOfLibrary(player, topc);
+        }
+
         // looks like perfect code for Delver of Secrets, but what about other cards? 
         return topc.isInstant() || topc.isSorcery();
     }
