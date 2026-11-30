@@ -12,6 +12,7 @@ import forge.game.card.*;
 import forge.game.combat.Combat;
 import forge.game.combat.CombatUtil;
 import forge.game.cost.Cost;
+import forge.game.cost.CostPutCounter;
 import forge.game.keyword.Keyword;
 import forge.game.phase.PhaseHandler;
 import forge.game.phase.PhaseType;
@@ -595,6 +596,9 @@ public class EffectAi extends SpellAbilityAi {
             }
 
             return new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);
+        } else if (isFreeLoyaltyGain(sa)) {
+            // moxgate 0146: "+N: <effect>" costs nothing and raises loyalty, so there is nothing to weigh
+            randomReturn = true;
         } else { //no AILogic
             return new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);
         }
@@ -628,6 +632,11 @@ public class EffectAi extends SpellAbilityAi {
         }
 
         return randomReturn ? new AiAbilityDecision(100, AiPlayDecision.WillPlay) : new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);
+    }
+
+    /** moxgate 0146: a planeswalker ability that only adds loyalty and needs no target (a targeted one needs logic to pick it). */
+    private static boolean isFreeLoyaltyGain(final SpellAbility sa) {
+        return sa.isPwAbility() && !sa.usesTargeting() && sa.getPayCosts().hasOnlySpecificCostType(CostPutCounter.class);
     }
 
     @Override
