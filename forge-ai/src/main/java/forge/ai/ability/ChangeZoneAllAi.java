@@ -3,9 +3,13 @@ package forge.ai.ability;
 import forge.ai.*;
 import forge.game.Game;
 import forge.game.ability.AbilityUtils;
+import forge.game.ability.ApiType;
 import forge.game.card.*;
 import forge.game.cost.Cost;
 import forge.game.phase.PhaseType;
+import forge.game.replacement.ReplacementEffect;
+import forge.game.replacement.ReplacementType;
+import forge.game.player.GameLossReason;
 import forge.game.player.Player;
 import forge.game.player.PlayerActionConfirmMode;
 import forge.game.player.PlayerCollection;
@@ -281,6 +285,34 @@ public class ChangeZoneAllAi extends SpellAbilityAi {
         return true;
     }
 
+    /** moxgate 0148: the effect moves the AI's whole library to exile or graveyard and no SubAbility refills it (Leveler). */
+    private static boolean emptiesOwnLibrary(Player ai, SpellAbility sa, ZoneType origin, ZoneType destination,
+            CardCollectionView moved) {
+        return origin == ZoneType.Library && (destination == ZoneType.Exile || destination == ZoneType.Graveyard)
+                && !sa.usesTargeting() && !sa.hasParam("Defined") && !sa.hasParam("TypeLimit")
+                && sa.getSubAbility() == null
+                && !moved.isEmpty() && moved.size() == ai.getCardsIn(ZoneType.Library).size();
+    }
+
+    /** moxgate 0148: an empty library is no loss when the AI cannot lose, or a Draw replacement wins instead
+     *  (Platinum Angel; Laboratory Maniac, Jace, Wielder of Mysteries). */
+    private static boolean survivesAnEmptyLibrary(Player ai) {
+        if (ai.cantLoseCheck(GameLossReason.Milled)) {
+            return true;
+        }
+        for (final Card c : ai.getCardsIn(ZoneType.Battlefield)) {
+            for (final ReplacementEffect re : c.getReplacementEffects()) {
+                if (re.getMode() == ReplacementType.Draw) {
+                    final SpellAbility instead = re.ensureAbility();
+                    if (instead != null && instead.getApi() == ApiType.WinsGame) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     @Override
     protected AiAbilityDecision doTriggerNoCost(Player ai, final SpellAbility sa, boolean mandatory) {
         final ZoneType destination = ZoneType.smartValueOf(sa.getParam("Destination"));
@@ -294,6 +326,10 @@ public class ChangeZoneAllAi extends SpellAbilityAi {
         humanType = AbilityUtils.filterListByType(humanType, sa.getParam("ChangeType"), sa);
         CardCollectionView computerType = ai.getCardsIn(origin);
         computerType = AbilityUtils.filterListByType(computerType, sa.getParam("ChangeType"), sa);
+        // moxgate 0148: exiling the whole library with nothing put back loses at the next draw (CR 704.5b)
+        if (!mandatory && emptiesOwnLibrary(ai, sa, origin, destination, computerType) && !survivesAnEmptyLibrary(ai)) {
+            return new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);
+        }
         if (origin.equals(ZoneType.Hand) || origin.equals(ZoneType.Library)) {
             if (sa.usesTargeting()) {
                 final PlayerCollection oppList = ai.getOpponents().filter(PlayerPredicates.isTargetableBy(sa));
