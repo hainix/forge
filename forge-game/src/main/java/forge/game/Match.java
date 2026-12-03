@@ -84,7 +84,7 @@ public class Match {
             for (Entry<Player, Card> kv : list.entries()) {
                 Player p = kv.getKey();
                 game.getAction().moveTo(ZoneType.Ante, kv.getValue(), null, AbilityKey.newMap());
-                game.fireEvent(new GameEventAddLog(GameLogEntryType.ANTE, p + " anted " + kv.getValue()));
+                game.fireEvent(new GameEventAddLog(GameLogEntryType.ANTE, p + " anted " + kv.getValue(), EventFacts.byActor(p.getView())));
             }
             game.fireEvent(GameEventAnteCardsSelected.fromCards(list));
         }
@@ -98,9 +98,6 @@ public class Match {
 
         // will pull UI dialog, when the UI is listening
         game.fireEvent(new GameEventGameFinished());
-
-        //run GC after game is finished
-        System.gc();
     }
 
     /**

@@ -687,7 +687,6 @@ public final class StormSolver {
 
 
     /** When the collector was last asked for: the used heap is mostly garbage that is not collected yet. */
-    private static long lastGc;
 
     /**
      * The heap is nearly full of live data. The used memory of a search is mostly garbage, so the first time it looks
@@ -698,11 +697,8 @@ public final class StormSolver {
         if (rt.totalMemory() - rt.freeMemory() <= rt.maxMemory() * MEMORY_LIMIT) {
             return false;
         }
-        final long now = System.nanoTime();
-        if (now - lastGc > 1_000_000_000L) {
-            System.gc();
-            lastGc = System.nanoTime();
-        }
+        // moxgate 0084: no System.gc() here. forge-host runs every live game on one JVM, so an explicit full GC freezes
+        // them all (MatchNoExplicitGcTest). The search just treats a nearly full heap as low memory and backs off.
         return rt.totalMemory() - rt.freeMemory() > rt.maxMemory() * MEMORY_LIMIT;
     }
 

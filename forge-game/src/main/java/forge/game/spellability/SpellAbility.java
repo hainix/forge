@@ -36,6 +36,7 @@ import forge.card.ColorSet;
 import forge.card.MagicColor;
 import forge.card.mana.ManaAtom;
 import forge.game.CardTraitBase;
+import forge.game.EventFacts;
 import forge.game.Game;
 import forge.game.GameActionUtil;
 import forge.game.GameEntity;
@@ -119,6 +120,14 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
 
     // TODO move AI specific field to its module
     private boolean skip = false;
+    // moxgate patch 0084: what an Animate effect set when this ability resolved, for the resolved event.
+    private EventFacts.Animated animated;
+    // moxgate 0084 (activation lookback, br-20261106-sd4272): the zone the host was in when this ability's costs began to be
+    // paid, for an ability activated from outside the battlefield (graveyard, hand, exile ...). A cost can move the host
+    // ("Exile this card from your graveyard", cycling's discard), and a "whenever you activate an ability of a card in your
+    // graveyard" trigger must still see the zone the ability was activated FROM. Null when the host was on the battlefield
+    // (its leaving is covered by the game's LKI) or was never stamped. A bare reference: stamped for every payment.
+    private forge.game.zone.Zone activationZone;
 
     private Cost payCosts;
     private SpellAbilityRestriction restrictions;
@@ -135,7 +144,10 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
     private TreeBasedTable<String, Boolean, CardCollection> paidLists = TreeBasedTable.create();
     private EnumMap<AbilityKey, Object> triggeringObjects = AbilityKey.newMap();
     private EnumMap<AbilityKey, Object> replacingObjects = AbilityKey.newMap();
-    private final Supplier<List<String>> pipsToReduce = Suppliers.memoize(ArrayList::new);
+    // moxgate 0084: copy-on-write. copy() is a shallow clone, so a memoized list was SHARED by every copy and a probe's
+    // addOptionalCosts(copy, [ReduceX]) wrote its pip into the live ability's list (a declined Defiler option kept
+    // its discount, br-20261020-k8peol). Never mutated in place: addOptionalCost / clearPipsToReduce swap in a new list.
+    private List<String> pipsToReduce = new ArrayList<>();
     private List<AbilitySub> chosenList = null;
     private final Supplier<CardCollection> tappedForConvoke = Suppliers.memoize(CardCollection::new);
     private Card sacrificedAsOffering;
@@ -153,6 +165,10 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
 
     private TargetRestrictions targetRestrictions;
     private TargetChoices targetChosen = new TargetChoices();
+    // moxgate 0084 (ward target preference): targets the AI is steering away from for the length of ONE decision (a warded permanent it
+    // cannot pay for, see forge.ai.WardTargetPreference). Held on the ROOT ability, consulted by canTarget, and always
+    // cleared by the code that set it: null means the stock behaviour. Never copied by clone().
+    private transient java.util.Set<GameObject> aiExcludedTargets = null;
 
     private Integer dividedValue = null;
 
@@ -336,6 +352,17 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
     }
 
     public int amountOfManaGenerated(boolean multiply) {
+        // moxgate 0084 (engine limits 0141): one activation makes at most EngineLimits.MANA_PER_ACTIVATION, whatever the Amount
+        // reads and however many colours it is multiplied by. Silent: this is read by predictions and probes too.
+        return forge.game.EngineLimits.mana(rawAmountOfManaGenerated(multiply));
+    }
+
+    /** moxgate 0084 (engine limits 0141): true when the limit cuts what this ability makes (the real resolution writes the row). */
+    public boolean amountOfManaExceedsLimit() {
+        return rawAmountOfManaGenerated(true) > forge.game.EngineLimits.MANA_PER_ACTIVATION;
+    }
+
+    private int rawAmountOfManaGenerated(boolean multiply) {
         int result = 0;
         AbilityManaPart mp = getManaPart();
         if (mp != null && metConditions()) {
@@ -345,7 +372,8 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
                 result += amount;
             } else {
                 // For cards that produce like {C}{R} vs cards that produce {R}{R}.
-                result += mp.mana(this).split(" ").length * amount;
+                // moxgate 0084 (engine limits 0141): an int product of two game values wraps negative
+                result += forge.game.EngineLimits.saturatingTimes(mp.mana(this).split(" ").length, amount);
             }
         }
         return result;
@@ -524,6 +552,35 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
         }
     }
 
+    // moxgate 0084: setActivatingPlayer trickles down a chain, but a child attached AFTER the parent was
+    // activated (a keyword granted to a spell on the stack appends its sub-ability to the spell's own
+    // ability: Paradigm, Epic, Cipher, Splice) never saw that call and kept a null activator, which the
+    // resolving effect then dereferenced. Every link under the child that has no activator takes the nearest
+    // one above it; a link that already has one keeps it (unlike setActivatingPlayer, which overwrites).
+    private void inheritActivatingPlayer(final SpellAbility child) {
+        if (child != null && activatingPlayer != null) {
+            child.fillMissingActivatingPlayer(activatingPlayer);
+        }
+    }
+
+    private void fillMissingActivatingPlayer(final Player inherited) {
+        if (getActivatingPlayer() == null) {
+            activatingPlayer = inherited;
+        }
+        final Player mine = getActivatingPlayer();
+        if (subAbility != null) {
+            ((SpellAbility) subAbility).fillMissingActivatingPlayer(mine);
+        }
+        for (SpellAbility sa : additionalAbilities.values()) {
+            sa.fillMissingActivatingPlayer(mine);
+        }
+        for (List<AbilitySub> list : additionalAbilityLists.values()) {
+            for (AbilitySub sa : list) {
+                ((SpellAbility) sa).fillMissingActivatingPlayer(mine);
+            }
+        }
+    }
+
     public Player getTargetingPlayer() {
         return targetingPlayer;
     }
@@ -536,6 +593,15 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
     }
     public void setChoosingPlayer(Player choosingPlayer0) {
         choosingPlayer = choosingPlayer0;
+    }
+
+    // moxgate 0084: the player CharmEffect.faceDilemma counted a dilemma for at this cast's mode choice (null: none counted)
+    private Player dilemmaFacedBy;
+    public Player getDilemmaFacedBy() {
+        return dilemmaFacedBy;
+    }
+    public void setDilemmaFacedBy(Player p) {
+        dilemmaFacedBy = p;
     }
 
     /**
@@ -572,7 +638,9 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
         optionalCosts = EnumSet.copyOf(optionalCosts);
         optionalCosts.add(cost);
         if (!cost.getPip().isEmpty()) {
-            pipsToReduce.get().add(cost.getPip());
+            final List<String> next = new ArrayList<>(pipsToReduce);
+            next.add(cost.getPip());
+            pipsToReduce = next;
         }
     }
     public boolean isOptionalCostPaid(OptionalCost cost) {
@@ -860,7 +928,17 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
     }
 
     public boolean metConditions() {
-        return getConditions() != null && getConditions().areMet(this);
+        final SpellAbilityCondition conditions = getConditions();
+        if (conditions == null) {
+            return false;
+        }
+        // moxgate 0131: the mana-payment helpers above (canProduce, isManaAbilityFor, ...) and the AI's mana scan read an
+        // ability's conditions before anyone has activated it, so getActivatingPlayer() is null. Stock areMet then printed
+        // "<card> Did not have activator set in SpellAbility_Condition.checkConditions()" (184,799 lines in 3 hours of
+        // production) and fell back to the host card's controller. Make that same choice here, without touching the ability's
+        // state (setActivatingPlayer trickles into sub-abilities), so nothing is printed and nothing changes.
+        final Player activator = getActivatingPlayer() != null ? getActivatingPlayer() : getHostCard().getController();
+        return conditions.areMet(this, activator);
     }
 
     public List<Mana> getPayingMana() {
@@ -1147,6 +1225,7 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
         subAbility = subAbility0;
         if (subAbility != null) {
             subAbility.setParent(this);
+            inheritActivatingPlayer(subAbility);
         }
         view.updateDescription(this); //description changes when sub-abilities change
     }
@@ -1172,6 +1251,7 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
             if (sa instanceof AbilitySub) {
                 ((AbilitySub)sa).setParent(this);
             }
+            inheritActivatingPlayer(sa);
             additionalAbilities.put(name, sa);
         }
         view.updateDescription(this); //description changes when sub-abilities change
@@ -1194,6 +1274,7 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
             List<AbilitySub> result = Lists.newArrayList(list);
             for (AbilitySub sa : result) {
                 sa.setParent(this);
+                inheritActivatingPlayer(sa);
             }
             additionalAbilityLists.put(name, result);
         }
@@ -1218,6 +1299,13 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
     }
     public void setMayPlay(final CardPlayOption sta) {
         mayPlay = sta;
+    }
+
+    public forge.game.zone.Zone getActivationZone() {
+        return activationZone;
+    }
+    public void setActivationZone(final forge.game.zone.Zone zone) {
+        this.activationZone = zone;
     }
 
     public SpellAbility copy() {
@@ -1277,6 +1365,7 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
                 clone.changeZoneTable = new CardZoneTable(changeZoneTable);
             }
 
+            clone.aiExcludedTargets = null;
             clone.payingMana = Lists.newArrayList(payingMana);
             clone.paidAbilities = Lists.newArrayList();
             clone.setPaidHash(getPaidHash());
@@ -1385,6 +1474,9 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
         }
 
         final SpellAbility rootAbility = this.getRootAbility();
+        if (rootAbility.aiExcludedTargets != null && rootAbility.aiExcludedTargets.contains(entity)) {
+            return false;
+        }
         // 115.5. A spell or ability on the stack is an illegal target for itself.
         // (This covers the spell case.)
         if (rootAbility.isSpell() && rootAbility.getHostCard() == entity) {
@@ -1598,10 +1690,10 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
     }
 
     public List<String> getPipsToReduce() {
-        return pipsToReduce.get();
+        return java.util.Collections.unmodifiableList(pipsToReduce);
     }
     public final void clearPipsToReduce() {
-        pipsToReduce.get().clear();
+        pipsToReduce = new ArrayList<>();
     }
 
     public CardCollection getTappedForConvoke() {
@@ -1806,6 +1898,14 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
     public void setTargets(TargetChoices targets) {
         // TODO should copy the target choices?
         targetChosen = targets;
+    }
+
+    public java.util.Set<GameObject> getAiExcludedTargets() {
+        return getRootAbility().aiExcludedTargets;
+    }
+
+    public void setAiExcludedTargets(final java.util.Set<GameObject> excluded) {
+        getRootAbility().aiExcludedTargets = excluded;
     }
 
     public void resetTargets() {
@@ -2696,5 +2796,15 @@ public abstract class SpellAbility extends CardTraitBase implements ISpellAbilit
             return;
         }
         maxWaterbend = AbilityUtils.calculateAmount(getHostCard(), cost.getMaxWaterbend(), this);
+    }
+
+    /** What an Animate effect set when this ability resolved; null for any other ability, or when it
+     *  did not apply. Read by the resolved event (moxgate patch 0084). */
+    public EventFacts.Animated getAnimated() {
+        return animated;
+    }
+
+    public void setAnimated(final EventFacts.Animated animated) {
+        this.animated = animated;
     }
 }

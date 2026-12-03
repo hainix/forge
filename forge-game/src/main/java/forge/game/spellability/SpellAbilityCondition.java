@@ -259,6 +259,15 @@ public class SpellAbilityCondition extends SpellAbilityVariables {
             System.out.println(sa.getHostCard().getName()
                     + " Did not have activator set in SpellAbility_Condition.checkConditions()");
         }
+        return areMet(sa, activator);
+    }
+
+    /**
+     * moxgate 0084: {@link #areMet(SpellAbility)} for a caller that already knows who the conditions read "You" as. The body is
+     * the stock body, unchanged; only the "no activator, so say so and use the host card's controller" step moved out to the
+     * one-argument form, so a caller that makes that choice itself does not trip the stock warning.
+     */
+    public final boolean areMet(final SpellAbility sa, Player activator) {
         final Game game = activator.getGame();
         final PhaseHandler phase = game.getPhaseHandler();
         final Card host = sa.getHostCard();

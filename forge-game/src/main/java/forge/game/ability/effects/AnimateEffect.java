@@ -1,5 +1,6 @@
 package forge.game.ability.effects;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -9,6 +10,7 @@ import com.google.common.collect.Lists;
 
 import forge.card.CardType;
 import forge.card.ColorSet;
+import forge.game.EventFacts;
 import forge.game.Game;
 import forge.game.ability.AbilityUtils;
 import forge.game.card.Card;
@@ -27,6 +29,7 @@ public class AnimateEffect extends AnimateEffectBase {
     public void resolve(final SpellAbility sa) {
         final Card source = sa.getHostCard();
         String duration = sa.getParam("Duration");
+        sa.setAnimated(null);
 
         String animateRemembered = null;
         String animateImprinted = null;
@@ -164,6 +167,7 @@ public class AnimateEffect extends AnimateEffectBase {
             }
         }
 
+        final List<forge.game.card.CardView> animatedViews = new ArrayList<>();
         for (final Card tgtC : tgts) {
             // CR 702.26e
             if (tgtC.isPhasedOut()) {
@@ -205,12 +209,58 @@ public class AnimateEffect extends AnimateEffectBase {
                 gameCard.becomesCrewed(sa);
             }
 
+            animatedViews.add(gameCard.getView());
             game.fireEvent(new GameEventCardStatsChanged(gameCard));
+        }
+
+        if (!animatedViews.isEmpty()) {
+            sa.setAnimated(animatedFacts(sa, animatedViews, power, toughness, types, removeTypes, finalColors, duration));
         }
 
         if (sa.hasParam("AtEOT") && !tgts.isEmpty()) {
             registerDelayedTrigger(sa, sa.getParam("AtEOT"), tgts);
         }
+    }
+
+    /** moxgate patch 0084: the facts of what this resolution set, as the effect resolved them
+     *  (chosen type and color substituted, SVar keywords told apart from plain ones). */
+    private static EventFacts.Animated animatedFacts(final SpellAbility sa, final List<forge.game.card.CardView> cards,
+            final Integer power, final Integer toughness, final CardType types, final CardType removeTypes,
+            final ColorSet finalColors, final String duration) {
+        final List<String> core = new ArrayList<>();
+        for (final CardType.CoreType ct : types.getCoreTypes()) {
+            core.add(ct.name());
+        }
+        final List<String> other = new ArrayList<>();
+        for (final CardType.Supertype st : types.getSupertypes()) {
+            other.add(st.name());
+        }
+        other.addAll(types.getSubtypes());
+        final List<String> colors = new ArrayList<>();
+        if (finalColors != null) {
+            if (finalColors.isColorless()) {
+                colors.add("colorless");
+            }
+            for (final forge.card.MagicColor.Color c : finalColors.getOrderedColors()) {
+                colors.add(c.getName());
+            }
+        }
+        // The effect substituted SVar keywords by their text; the raw param tells a plain keyword
+        // from a granted quoted ability or SVar.
+        final List<String> plain = new ArrayList<>();
+        boolean grantsAbilities = false;
+        final Card host = sa.getHostCard();
+        if (sa.hasParam("Keywords")) {
+            for (final String k : sa.getParam("Keywords").split(" & ")) {
+                if (k.startsWith("\"") || (host != null && host.hasSVar(k))) {
+                    grantsAbilities = true;
+                } else {
+                    plain.add(k);
+                }
+            }
+        }
+        return new EventFacts.Animated(cards, power, toughness, core, other, colors, plain,
+                duration == null ? "EndOfTurn" : duration, sa.hasParam("Name"), !removeTypes.isEmpty(), grantsAbilities);
     }
 
     /* (non-Javadoc)

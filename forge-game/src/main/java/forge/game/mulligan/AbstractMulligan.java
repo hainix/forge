@@ -1,6 +1,7 @@
 package forge.game.mulligan;
 
 import forge.game.GameLogEntryType;
+import forge.game.EventFacts;
 import forge.game.event.GameEventAddLog;
 import forge.game.card.Card;
 import forge.game.card.CardCollection;
@@ -40,6 +41,7 @@ public abstract class AbstractMulligan {
             Thread.sleep(100);
         } catch (InterruptedException e) {
             e.printStackTrace();
+            Thread.currentThread().interrupt(); // moxgate patch 0084 (br-20261103-runaway-guard-slow-unwind): never swallow the kill flag
         }
         player.shuffle(null);
         timesMulliganed++;
@@ -61,7 +63,12 @@ public abstract class AbstractMulligan {
         player.drawCards(handSizeAfterNextMulligan());
     }
 
+    // moxgate 0084: the keep row is written when the seat KEEPS (MulliganService), not here at the end of the whole
+    // process, where a 4-human pod saw all four rows arrive together at the last keep (br-20261126-1nxrl7).
+    public void logKeep() {
+        player.getGame().fireEvent(new GameEventAddLog(GameLogEntryType.MULLIGAN, Localizer.getInstance().getMessage("lblPlayerKeepNCardsHand", player.getName(), String.valueOf(player.getZone(ZoneType.Hand).size())), EventFacts.byActor(player.getView())));
+    }
+
     public void afterMulligan() {
-        player.getGame().fireEvent(new GameEventAddLog(GameLogEntryType.MULLIGAN, Localizer.getInstance().getMessage("lblPlayerKeepNCardsHand", player.getName(), String.valueOf(player.getZone(ZoneType.Hand).size()))));
     }
 }

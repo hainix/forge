@@ -18,6 +18,7 @@
 package forge.game.cost;
 
 import forge.game.GameLogEntryType;
+import forge.game.EventFacts;
 import forge.game.event.GameEventAddLog;
 import forge.game.card.*;
 import forge.game.player.Player;
@@ -140,6 +141,12 @@ public class CostReveal extends CostPartWithList {
     @Override
     protected Card doPayment(Player payer, SpellAbility ability, Card targetCard, final boolean effect) {
         targetCard.getGame().getAction().reveal(new CardCollection(targetCard), payer);
+        logPayment(ability, targetCard);
+        return targetCard;
+    }
+
+    /** moxgate 0084: one public "X reveals Y to pay a cost for Z" row per paid card, from either payment path. */
+    private static void logPayment(SpellAbility ability, Card targetCard) {
         StringBuilder sb = new StringBuilder();
         sb.append(ability.getActivatingPlayer());
         if (targetCard.isInZone(ZoneType.Hand)) {
@@ -149,8 +156,8 @@ public class CostReveal extends CostPartWithList {
         }
         sb.append(targetCard).append(" to pay a cost for ");
         sb.append(ability);
-        targetCard.getGame().fireEvent(new GameEventAddLog(GameLogEntryType.INFORMATION, sb.toString()));
-        return targetCard;
+        targetCard.getGame().fireEvent(new GameEventAddLog(GameLogEntryType.INFORMATION, sb.toString(),
+                EventFacts.byActor(ability.getActivatingPlayer().getView())));
     }
 
     @Override
@@ -161,6 +168,11 @@ public class CostReveal extends CostPartWithList {
     @Override
     protected CardCollectionView doListPayment(Player payer, SpellAbility ability, CardCollectionView targetCards, final boolean effect) {
         ability.getActivatingPlayer().getGame().getAction().reveal(targetCards, payer);
+        // moxgate 0084: stock logged the single-card path only, so a list payment (the native picker's
+        // answer, or the whole requirement taken at once) revealed cards and left no row.
+        for (Card c : targetCards) {
+            logPayment(ability, c);
+        }
         return targetCards;
     }
 
