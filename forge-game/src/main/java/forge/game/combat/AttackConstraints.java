@@ -82,6 +82,190 @@ public class AttackConstraints {
      *         </ul>
      */
     public Pair<Map<Card, GameEntity>, Integer> getLegalAttackers() {
+        return computeLegalAttackers(null);
+    }
+
+    /**
+     * Moxgate (patch 0085): true when anything at all constrains the declaration from below - a creature
+     * with a requirement (goad, "attacks each combat if able", the conditional AttackRequirement coupling
+     * of War's Toll) or a player-level requirement ("a creature must attack [entity]"). With none, the
+     * empty declaration is legal and {@link #getLegalAttackers} has nothing to say, so a caller that only
+     * wants the minimum-violation attack can skip the solve entirely (it re-derives the whole constraint
+     * set, creatures x defenders, and is the one exponential walk in combat).
+     */
+    public boolean hasAnyRequirement() {
+        // moxgate 0085: playerRequirements is a per-attacking-player map since upstream 2.0.16 (Two-Headed Giant), and holds an
+        // entry (possibly an empty multimap) for every head, so "any player-level requirement" is any non-empty multimap
+        for (final Multimap<GameEntity, StaticAbility> reqs : playerRequirements.values()) {
+            if (!reqs.isEmpty()) {
+                return true;
+            }
+        }
+        for (final AttackRequirement r : requirements.values()) {
+            if (r != null && r.hasRequirement()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** What {@link #getLegalAttackers(long)} found: the best attack, or none because the work budget ran out. */
+    public static final class BudgetedAttack {
+        /** The minimum-violation legal attack ({@link #getLegalAttackers}'s result); null when {@link #timedOut}. */
+        public final Pair<Map<Card, GameEntity>, Integer> best;
+        /** True when the solve stopped at its budget: no answer, which is not "no requirement". */
+        public final boolean timedOut;
+        /** Work units spent (one per requirement visited per recursion; the unit of the budget). */
+        public final long spent;
+
+        BudgetedAttack(final Pair<Map<Card, GameEntity>, Integer> best, final boolean timedOut, final long spent) {
+            this.best = best;
+            this.timedOut = timedOut;
+            this.spent = spent;
+        }
+    }
+
+    /**
+     * Moxgate (patch 0085): {@link #getLegalAttackers()} with a work budget. {@code collectLegalAttackers}
+     * forks (with and without a creature) for every creature that "causes to attack" or carries a predicate
+     * restriction (NOT_ALONE, NEED_TWO_OTHERS, ...) while a global attack maximum is in force, so it is
+     * exponential in those creatures; goad forks nothing. The budget counts work units (deterministic, unlike
+     * a clock) and a solve that exhausts it reports {@code timedOut} instead of hanging the game thread.
+     */
+    public BudgetedAttack getLegalAttackers(final long maxWork) {
+        final Budget budget = new Budget(maxWork);
+        try {
+            return new BudgetedAttack(computeLegalAttackers(budget), false, budget.spent);
+        } catch (final BudgetExceeded e) {
+            return new BudgetedAttack(null, true, budget.spent);
+        }
+    }
+
+    private static final class Budget {
+        private final long max;
+        private long spent;
+
+        Budget(final long max) {
+            this.max = max;
+        }
+
+        void spend(final long units) {
+            spent += units;
+            if (spent > max) {
+                throw new BudgetExceeded();
+            }
+        }
+    }
+
+    private static final class BudgetExceeded extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        BudgetExceeded() {
+            super("legal-attack budget exhausted", null, false, false);
+        }
+    }
+
+    /**
+     * Moxgate (patch 0085): the creatures EVERY legal declaration contains, among the required members of {@code best} (the
+     * attack {@link #getLegalAttackers} found, {@code v} its violation count). Under a limit that cannot fit every requirement
+     * (CR 508.1d) the player chooses which required creatures go, so "the best attack holds it" is not "it is forced": a creature
+     * is forced only when the best attack WITHOUT it breaks more requirements than v. With no attack cap, no per-defender cap and
+     * no predicate restriction nothing can be traded away, so every required member is forced and no solve runs. One budget
+     * covers every probe, and charges each one for its own setup (a probe re-reads every possible attacker); a probe that runs out
+     * leaves it, and the rest, unforced (a missing lock costs one refused submission, a wrong one removes a legal play). Past
+     * {@link #MAX_FORCED_PROBES} required creatures nothing is probed or locked: N probes are N whole-board solves.
+     */
+    public Set<Card> getForcedAttackers(final Map<Card, GameEntity> best, final int v, final long maxWork) {
+        final Set<Card> required = new java.util.LinkedHashSet<>();
+        for (final Card c : best.keySet()) {
+            final AttackRequirement r = requirements.get(c);
+            if (r != null && r.isRequiredToAttack()) {
+                required.add(c);
+            }
+        }
+        if (required.isEmpty() || !canTradeRequirements()) {
+            return required;
+        }
+        final Set<Card> forced = new java.util.LinkedHashSet<>();
+        if (required.size() > MAX_FORCED_PROBES) {
+            return forced; // moxgate 0085: a few hundred goaded tokens must not cost hundreds of solves
+        }
+        final Budget budget = new Budget(maxWork);
+        try {
+            for (final Card c : required) {
+                budget.spend(1 + possibleAttackers.size());
+                if (computeLegalAttackers(budget, c).getRight() > v) {
+                    forced.add(c);
+                }
+            }
+        } catch (final BudgetExceeded e) {
+            // out of budget: what is not proven forced stays unlocked
+        }
+        return forced;
+    }
+
+    /** The most required creatures {@link #getForcedAttackers} probes one by one. */
+    public static final int MAX_FORCED_PROBES = 16;
+
+    private boolean canTradeRequirements() {
+        if (globalRestrictions.getMax() != null || !globalRestrictions.getDefenderMax().isEmpty()) {
+            return true;
+        }
+        for (final AttackRestriction r : restrictions.values()) {
+            if (!r.getTypes().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Moxgate (patch 0085): the creatures whose requirement {@code declared} leaves unmet although they could have met it (a
+     * defender they may attack, at no cost, that obeys more of it), for the refusal's reason. A creature that cannot attack at
+     * all (tapped, taxed) owes the same violations to every declaration and is not named.
+     */
+    public List<Card> getUnmetRequirers(final Map<Card, GameEntity> declared) {
+        final List<Card> out = new java.util.ArrayList<>();
+        for (final Card c : possibleAttackers) {
+            final AttackRequirement r = requirements.get(c);
+            if (r == null || !r.isRequiredToAttack()) {
+                continue;
+            }
+            int reachable = 0;
+            for (final Pair<GameEntity, Integer> p : r.getSortedRequirements()) {
+                if (restrictions.get(c).canAttack(p.getLeft()) && CombatUtil.getAttackCost(c.getGame(), c, p.getLeft()) == null) {
+                    reachable = Math.max(reachable, p.getRight());
+                }
+            }
+            if (r.requiredAt(declared.get(c)) < reachable) {
+                out.add(c);
+            }
+        }
+        return out;
+    }
+
+    /** Moxgate (patch 0085): the PlayerMustAttack statics {@code declared} leaves unmet (same read as {@link #countViolations}). */
+    public List<StaticAbility> getUnmetPlayerRequirements(final Map<Card, GameEntity> declared) {
+        final List<StaticAbility> out = new java.util.ArrayList<>();
+        for (final Entry<Player, Multimap<GameEntity, StaticAbility>> requirementsOf : playerRequirements.entrySet()) {
+            final List<GameEntity> attacked = declared.entrySet().stream()
+                    .filter(e -> e.getKey().getController().equals(requirementsOf.getKey())).map(Entry::getValue).collect(Collectors.toList());
+            final Multimap<StaticAbility, GameEntity> inverted = MultimapBuilder.hashKeys().arrayListValues().build();
+            for (final Entry<StaticAbility, Collection<GameEntity>> en : Multimaps.invertFrom(requirementsOf.getValue(), inverted).asMap().entrySet()) {
+                if (Collections.disjoint(en.getValue(), attacked)) {
+                    out.add(en.getKey());
+                }
+            }
+        }
+        return out;
+    }
+
+    private Pair<Map<Card, GameEntity>, Integer> computeLegalAttackers(final Budget budget) {
+        return computeLegalAttackers(budget, null);
+    }
+
+    /** {@code excluded}: a creature that may not attack in this solve (null: none), the probe of {@link #getForcedAttackers}. */
+    private Pair<Map<Card, GameEntity>, Integer> computeLegalAttackers(final Budget budget, final Card excluded) {
         final int myMax = Math.min(Objects.requireNonNullElse(globalRestrictions.getMax(), Integer.MAX_VALUE), possibleAttackers.size());
         if (myMax == 0) {
             return Pair.of(Collections.emptyMap(), 0);
@@ -89,6 +273,9 @@ public class AttackConstraints {
 
         final Map<Map<Card, GameEntity>, Integer> possible = new LinkedHashMap<>();
         final List<Attack> reqs = getSortedFilteredRequirements();
+        if (excluded != null) {
+            reqs.removeIf(findAll(excluded));
+        }
         final CardCollection myPossibleAttackers = new CardCollection(possibleAttackers);
 
         // First, remove all requirements of creatures that aren't going attack this combat anyway
@@ -151,7 +338,7 @@ public class AttackConstraints {
         // violation-count tie, so insertion order decides which attack is chosen instead of a
         // HashSet keyed by attack-config maps whose hashCodes come from Card identity hashes,
         // i.e. per-JVM-random - which made the AI's attack nondeterministic.
-        final FCollection<Map<Card, GameEntity>> legalAttackers = collectLegalAttackers(reqs, myMax);
+        final FCollection<Map<Card, GameEntity>> legalAttackers = collectLegalAttackers(reqs, myMax, budget);
         for (final Map<Card, GameEntity> attackMap : legalAttackers) {
             possible.put(attackMap, countViolations(attackMap));
         }
@@ -167,12 +354,15 @@ public class AttackConstraints {
                 .orElseThrow(NoSuchElementException::new);
     }
 
-    private FCollection<Map<Card, GameEntity>> collectLegalAttackers(final List<Attack> reqs, final int maximum) {
+    private FCollection<Map<Card, GameEntity>> collectLegalAttackers(final List<Attack> reqs, final int maximum, final Budget budget) {
         return new FCollection<>
-                (collectLegalAttackers(Collections.emptyMap(), deepClone(reqs), new CardCollection(), maximum));
+                (collectLegalAttackers(Collections.emptyMap(), deepClone(reqs), new CardCollection(), maximum, budget));
     }
-    private List<Map<Card, GameEntity>> collectLegalAttackers(final Map<Card, GameEntity> attackers, final List<Attack> reqs, final CardCollection reserved, final int maximum) {
+    private List<Map<Card, GameEntity>> collectLegalAttackers(final Map<Card, GameEntity> attackers, final List<Attack> reqs, final CardCollection reserved, final int maximum, final Budget budget) {
         final List<Map<Card, GameEntity>> result = Lists.newLinkedList();
+        if (budget != null) {
+            budget.spend(1 + reqs.size());
+        }
 
         int localMaximum = maximum;
         final boolean isLimited = globalRestrictions.getMax() != null;
@@ -181,6 +371,9 @@ public class AttackConstraints {
         int attackersNeeded = 0;
 
         outer: while (!reqs.isEmpty()) {
+            if (budget != null) {
+                budget.spend(1);
+            }
             final Iterator<Attack> iterator = reqs.iterator();
             final Attack req = iterator.next();
             final boolean isReserved = reserved.contains(req.attacker);
@@ -234,7 +427,7 @@ public class AttackConstraints {
                     // try without
                     clonedReqs.removeIf(findAll(req.attacker));
                     final CardCollection clonedReserved = new CardCollection(reserved);
-                    result.addAll(collectLegalAttackers(myAttackers, clonedReqs, clonedReserved, localMaximum));
+                    result.addAll(collectLegalAttackers(myAttackers, clonedReqs, clonedReserved, localMaximum, budget));
                     haveTriedWithout = true;
                 }
             }
@@ -261,7 +454,7 @@ public class AttackConstraints {
                     final List<Attack> clonedReqs = deepClone(reqs);
                     clonedReqs.removeIf(findAll(req.attacker));
                     final CardCollection clonedReserved = new CardCollection(reserved);
-                    result.addAll(collectLegalAttackers(myAttackers, clonedReqs, clonedReserved, localMaximum));
+                    result.addAll(collectLegalAttackers(myAttackers, clonedReqs, clonedReserved, localMaximum, budget));
                     haveTriedWithout = true;
                 }
             }

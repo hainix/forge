@@ -17,7 +17,15 @@ import com.google.common.collect.MultimapBuilder;
 public class StaticAbilityMustAttack {
 
     public static List<GameEntity> entitiesMustAttack(final Card attacker) {
-        final List<GameEntity> entityList = new ArrayList<>();
+        return new ArrayList<>(mustAttackSources(attacker).values());
+    }
+
+    /**
+     * moxgate 0085: the MustAttack statics that apply to {@code attacker}, each with the entities it names (the attacker itself:
+     * "attacks each combat if able", no particular entity). {@link #entitiesMustAttack} is this map's values, in the same order.
+     */
+    public static Multimap<StaticAbility, GameEntity> mustAttackSources(final Card attacker) {
+        final Multimap<StaticAbility, GameEntity> entityList = MultimapBuilder.linkedHashKeys().arrayListValues().build();
         final Game game = attacker.getGame();
         for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
@@ -33,11 +41,11 @@ public class StaticAbilityMustAttack {
                                 // CR 506.2
                                 continue;
                             }
-                            entityList.add(e);
+                            entityList.put(stAb, e);
                         }
                     } else {
                         // if the list is only the attacker, the attacker must attack, but no specific entity
-                        entityList.add(attacker);
+                        entityList.put(stAb, attacker);
                     }
                 }
             }

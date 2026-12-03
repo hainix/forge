@@ -24,6 +24,8 @@ public class AttackRequirement {
     private final Map<GameEntity, Integer> defenderSpecific;
     private final Multimap<Card, StaticAbility> causesToAttack;
     private final Card attacker;
+    /** moxgate 0085: the MustAttack statics that put a live requirement on this creature (goad is the creature's own state). */
+    private final List<StaticAbility> mustAttackStatics = new java.util.ArrayList<>();
 
     public AttackRequirement(final Card attacker, final Multimap<Card, StaticAbility> causesToAttack, final FCollectionView<GameEntity> possibleDefenders) {
         this.defenderSpecific = new LinkedHashMap<>();
@@ -39,8 +41,8 @@ public class AttackRequirement {
         }
 
         //MustAttack static check
-        final List<GameEntity> mustAttack = StaticAbilityMustAttack.entitiesMustAttack(attacker);
-        for (GameEntity e : mustAttack) {
+        final Multimap<StaticAbility, GameEntity> mustAttackBy = StaticAbilityMustAttack.mustAttackSources(attacker);
+        for (GameEntity e : mustAttackBy.values()) {
             if (e.equals(attacker)) {
                 nAttackAnything++;
             } else {
@@ -59,7 +61,10 @@ public class AttackRequirement {
         for (final GameEntity entity : defenderSpecific.keySet()) {
             boolean removeThis = false;
             if (entity instanceof Player) {
-                if (!((Player) entity).isInGame()) {
+                // moxgate 0085: a required player that is not an opponent (a teammate, the attacker's own controller) can
+                // never be attacked, so the requirement is impossible and ignored (CR 508.1d, 506.2, 102.3).
+                final Player reqPlayer = (Player) entity;
+                if (!reqPlayer.isInGame() || !reqPlayer.isOpponentOf(attacker.getController())) {
                     removeThis = true;
                 }
             } else if (entity instanceof Card) {
@@ -75,6 +80,23 @@ public class AttackRequirement {
             }
         }
         defenderSpecific.keySet().removeAll(toRemove);
+
+        // moxgate 0085: keep the statics whose requirement survived (a static that names only a dropped entity is no source)
+        for (final Map.Entry<StaticAbility, Collection<GameEntity>> en : mustAttackBy.asMap().entrySet()) {
+            if (en.getValue().stream().anyMatch(e -> e.equals(attacker) || !toRemove.contains(e))) {
+                mustAttackStatics.add(en.getKey());
+            }
+        }
+    }
+
+    /** moxgate 0085: the MustAttack statics behind this creature's requirement (empty when goad alone, or nothing, requires it). */
+    public List<StaticAbility> getMustAttackStatics() {
+        return mustAttackStatics;
+    }
+
+    /** moxgate 0085: how many requirements attacking {@code defender} (null: not attacking) obeys. */
+    public int requiredAt(final GameEntity defender) {
+        return defender == null ? 0 : defenderSpecific.getOrDefault(defender, 0);
     }
 
     public Card getAttacker() {
@@ -83,6 +105,19 @@ public class AttackRequirement {
 
     public boolean hasRequirement() {
         return defenderSpecific.values().stream().anyMatch(i -> i > 0 ) || !causesToAttack.isEmpty();
+    }
+
+    /**
+     * Moxgate (patch 0085): true when THIS creature is itself required to attack: goad, "attacks each
+     * combat if able", or "must attack [entity]" leave a count above zero on some defender. It is the
+     * per-creature lock; it is false for the conditional {@link #getCausesToAttack} coupling (War's Toll:
+     * "if a creature attacks, all creatures that player controls attack if able"), which obliges no
+     * creature until another one attacks, and for player-level requirements (those force SOME attack, not
+     * a particular creature). {@link #hasRequirement()} is the broader "something is required of this
+     * creature" the constraint solver uses.
+     */
+    public boolean isRequiredToAttack() {
+        return defenderSpecific.values().stream().anyMatch(i -> i > 0);
     }
 
     public final Multimap<Card, StaticAbility> getCausesToAttack() {
