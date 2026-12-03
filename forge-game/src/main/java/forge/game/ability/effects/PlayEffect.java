@@ -195,7 +195,15 @@ public class PlayEffect extends SpellAbilityEffect {
         Predicate<SpellAbility> validSA;
         if (sa.hasParam("ValidSA")) {
             validSA = SpellAbilityPredicates.isValid(sa.getParam("ValidSA").split(","), controller, source, sa);
-            tgtCards.removeIf(c -> AbilityUtils.getSpellsFromPlayEffect(c, controller, CardStateName.Original, false, validSA).isEmpty());
+            // moxgate 0047: a card dropped here is dropped before anything is asked, so the player reads it as "it did not
+            // work". The controller is told which card (and may say why, e.g. an additional cost it cannot pay).
+            tgtCards.removeIf(c -> {
+                if (!AbilityUtils.getSpellsFromPlayEffect(c, controller, CardStateName.Original, false, validSA).isEmpty()) {
+                    return false;
+                }
+                controller.getController().notifyPlayCardNotCastable(sa, c);
+                return true;
+            });
             if (tgtCards.isEmpty()) {
                 return;
             }
@@ -279,16 +287,26 @@ public class PlayEffect extends SpellAbilityEffect {
                 tgtCard.setCopiedPermanent(original);
                 if (zone != null) {
                     zone.add(tgtCard);
+                    // moxgate 0047: a token is never put in a non-battlefield zone's card list, so no static pass reaches this
+                    // copy. Run the MayPlay grants for it now, as for a card in that zone (Warped Space's {0}, Dracogenesis).
+                    game.getAction().checkStaticAbilities(false, new HashSet<>(Collections.singleton(tgtCard)), new CardCollection(tgtCard));
                 }
             }
 
             CardStateName state = CardStateName.Original;
 
             if (sa.hasParam("CastTransformed")) {
-                if (!tgtCard.changeToState(CardStateName.Backside)) {
+                // changeToState reports false for a NO-OP as well as for a real failure, and a
+                // card already showing its back face is transformed, not un-transformable.
+                // Reading the two the same way costs a defeated battle its free cast: the
+                // trigger has exiled it and the player has already said yes, so the whole cast
+                // is dropped with nothing to show for it.
+                if (tgtCard.getCurrentStateName() != CardStateName.Backside
+                        && !tgtCard.changeToState(CardStateName.Backside)) {
                     // Failed to transform. In the future, we might need to just remove this option and continue
                     amount--;
-                    System.err.println("CastTransformed failed for '" + tgtCard + "'.");
+                    System.err.println("CastTransformed failed for '" + tgtCard + "': no back face"
+                            + " (zone " + tgtCard.getZone() + ", states " + tgtCard.getStates() + ").");
                     continue;
                 }
                 state = CardStateName.Backside;
@@ -310,6 +328,8 @@ public class PlayEffect extends SpellAbilityEffect {
             }
 
             if (sas.isEmpty()) {
+                // moxgate 0047: the card was picked and offers no spell at all (e.g. its additional cost cannot be paid).
+                controller.getController().notifyPlayCardNotCastable(sa, tgtCard);
                 continue;
             }
 
