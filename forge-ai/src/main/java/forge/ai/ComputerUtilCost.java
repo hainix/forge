@@ -256,7 +256,8 @@ public class ComputerUtilCost {
 
     public static boolean checkForManaSacrificeCost(final Player ai, final Cost cost, final SpellAbility sourceAbility, final boolean effect) {
         // TODO cheating via autopay can still happen, need to get the real ai player from controlledBy
-        if (cost == null || !ai.isAI()) {
+        // moxgate 0150: inside ManaSacrifice.record the human seat's Auto test pass reserves like an AI seat's, so its victims are chosen and recorded
+        if (cost == null || !(ai.isAI() || ManaSacrifice.recording())) {
             return true;
         }
         for (final CostPart part : cost.getCostParts()) {
@@ -753,6 +754,22 @@ public class ComputerUtilCost {
         if (source.usesTargeting()) {
             final CardCollectionView targets = source.getTargets().getTargetCards();
             choices = IterableUtil.filter(choices, Predicate.not(CardPredicates.isController(ai).and(targets::contains)));
+        }
+        // moxgate 0118 (br-20261108-fd1w6z): a MANA ability's own cost (Phyrexian Tower's "Sacrifice a creature") is judged
+        // against the mana ability, which targets nothing. The spell or ability the mana is FOR chose its targets first
+        // (CR 601.2c, before mana abilities 601.2g and costs 601.2h), so spare what it targets as well: sacrificing it
+        // makes that spell or ability fizzle (CR 608.2b), e.g. Equip paid by sacrificing the creature it equips.
+        if (source.isManaAbility()) {
+            final SpellAbility paidFor = ComputerUtilMana.payingFor();
+            if (paidFor != null && paidFor != source) {
+                final CardCollection spared = new CardCollection();
+                for (final TargetChoices tc : paidFor.getAllTargetChoices()) {
+                    spared.addAll(tc.getTargetCards());
+                }
+                if (!spared.isEmpty()) {
+                    choices = IterableUtil.filter(choices, Predicate.not(CardPredicates.isController(ai).and(spared::contains)));
+                }
+            }
         }
         return new CardCollection(choices);
     }
