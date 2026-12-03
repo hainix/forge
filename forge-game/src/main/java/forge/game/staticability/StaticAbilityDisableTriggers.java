@@ -16,6 +16,12 @@ import java.util.function.Predicate;
 public class StaticAbilityDisableTriggers {
 
     public static boolean disabled(final Game game, final Trigger regtrig, final Map<AbilityKey, Object> runParams)  {
+        return disabledBy(game, regtrig, runParams) != null;
+    }
+
+    /** moxgate (Forge Truth E4): the card whose DisableTriggers static switches {@code regtrig} off,
+     *  or null when none does. {@link #disabled} is exactly {@code disabledBy(...) != null}. */
+    public static Card disabledBy(final Game game, final Trigger regtrig, final Map<AbilityKey, Object> runParams)  {
         CardCollectionView cardList = null;
         // if LTB look back
         if (regtrig.looksBackInTime()) {
@@ -36,11 +42,11 @@ public class StaticAbilityDisableTriggers {
                 }
 
                 if (isDisabled(stAb, regtrig, runParams)) {
-                    return true;
+                    return ca;
                 }
             }
         }
-        return false;
+        return null;
     }
 
     public static boolean isDisabled(final StaticAbility stAb, final Trigger regtrig, final Map<AbilityKey, Object> runParams) {

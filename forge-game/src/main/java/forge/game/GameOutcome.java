@@ -223,6 +223,16 @@ public final class GameOutcome implements Iterable<Entry<RegisteredPlayer, Playe
     public List<String> getOutcomeStrings() {
         List<String> outcomes = Lists.newArrayList();
         for (RegisteredPlayer player : playerNames.keySet()) {
+            // Moxgate: a loop-guard draw names its cause ONCE for the whole table, not "<each player> has accepted
+            // that the game is a draw" (nobody accepted anything: the engine ended the game).
+            final PlayerStatistics stats = playerRating.get(player);
+            final String cause = stats == null || stats.getOutcome() == null ? null : stats.getOutcome().drawCause;
+            if (cause != null) {
+                if (!outcomes.contains(cause)) {
+                    outcomes.add(cause);
+                }
+                continue;
+            }
             outcomes.add(getOutcomeString(player));
         }
         return outcomes;

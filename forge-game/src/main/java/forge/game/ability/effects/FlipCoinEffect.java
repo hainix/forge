@@ -1,16 +1,20 @@
 package forge.game.ability.effects;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import com.google.common.collect.Lists;
+import forge.game.EventFacts;
+import forge.game.GameLogEntryType;
 import forge.game.GameObject;
 import forge.game.ability.AbilityKey;
 import forge.game.ability.AbilityUtils;
 import forge.game.ability.SpellAbilityEffect;
 import forge.game.card.Card;
+import forge.game.event.GameEventAddLog;
 import forge.game.event.GameEventFlipCoin;
 import forge.game.player.Player;
 import forge.game.player.PlayerCollection;
@@ -56,6 +60,11 @@ public class FlipCoinEffect extends SpellAbilityEffect {
         int amount = 1;
         if (sa.hasParam("Amount")) {
             amount = AbilityUtils.calculateAmount(host, sa.getParam("Amount"), sa);
+        }
+        if (!forEachPlayer && !playersToFlip.isEmpty()) {
+            // moxgate 0081: one effect flips at most EngineLimits.REPEATS_PER_EFFECT coins (the wins and losses below count
+            // against the number really flipped)
+            amount = forge.game.EngineLimits.repeats(host.getGame(), amount);
         }
 
         for (final Player flipper : playersToFlip) {
@@ -171,23 +180,64 @@ public class FlipCoinEffect extends SpellAbilityEffect {
     public static int flipCoins(final Player flipper, final SpellAbility sa, final int amount) {
         return flipCoins(flipper, sa, amount, "");
     }
-    public static int flipCoins(final Player flipper, final SpellAbility sa, final int amount, final String info) {
+    public static int flipCoins(final Player flipper, final SpellAbility sa, int amount, final String info) {
         int multiplier = StaticAbilityFlipCoinMod.getFlipMultiplier(flipper);
         int result = 0;
         boolean won = false;
+        // moxgate 0081: a public entry too, so the same limit; and the TOTAL flips of a flip-until-you-lose loop are bounded
+        // (a fixed-result "you win every flip" never lets it end), the row written where the loop is really cut
+        amount = forge.game.EngineLimits.repeats(flipper.getGame(), amount);
+        int flipped = 0;
         do {
             Boolean fixedResult = StaticAbilityFlipCoinMod.fixedResult(flipper);
             for (int i = 0; i < amount; i++) {
                 String iterationInfo = amount > 1 ? " " + (i+1) + "/"  + amount : "";
                 won = flipCoin(flipper, sa, multiplier, fixedResult, info + iterationInfo);
+                flipped++;
                 if (won) {
                     result++;
                 }
+            }
+            if (won && sa.hasParam("FlipUntilYouLose") && flipped >= forge.game.EngineLimits.REPEATS_PER_EFFECT) {
+                forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.REPEATS, flipper.getGame());
+                break;
             }
             // CR 705.3 relevant: until is sequential
         }
         while (sa.hasParam("FlipUntilYouLose") && won);
         return result;
+    }
+
+    /**
+     * moxgate (owner 2026-11-10, br-20261107-4y2a86): an effect with several decisions logs every decision. A flip that put
+     * down more than one coin (Krark's Thumb: "flip two coins and ignore one") names each coin and, when the coins differed,
+     * the one that decided the flip; the result row that follows is unchanged. One coin per flip writes nothing extra.
+     * Every flip of every flip effect comes through flipCoin, so this is the one place the coins are disclosed.
+     */
+    private static void logCoins(final Player flipper, final SpellAbility sa, final List<Boolean> coins,
+            final boolean choice, final boolean noCall, final boolean result) {
+        if (coins.size() < 2) {
+            return;
+        }
+        final List<String> words = new ArrayList<>();
+        for (final boolean coin : coins) {
+            words.add(coinWord(coin, choice, noCall));
+        }
+        final StringBuilder sb = new StringBuilder();
+        sb.append(flipper.getName()).append(" flipped ").append(coins.size()).append(" coins: ").append(String.join(", ", words));
+        if (new HashSet<>(coins).size() > 1) {
+            sb.append(". Kept: ").append(coinWord(result, choice, noCall));
+        }
+        flipper.getGame().fireEvent(new GameEventAddLog(GameLogEntryType.INFORMATION, sb.toString(),
+                sa.getHostCard() == null ? null : sa.getHostCard().getView(), EventFacts.byActor(flipper.getView())));
+    }
+
+    /** One coin as the flip's own words say it: heads/tails when nothing was called, else win/lose against the call. */
+    private static String coinWord(final boolean coin, final boolean choice, final boolean noCall) {
+        if (noCall) {
+            return Localizer.getInstance().getMessage(coin ? "lblHeads" : "lblTails");
+        }
+        return Localizer.getInstance().getMessage(coin == choice ? "lblWin" : "lblLose");
     }
 
     /**
@@ -202,6 +252,7 @@ public class FlipCoinEffect extends SpellAbilityEffect {
      */
     private static boolean flipCoin(final Player flipper, final SpellAbility sa, int multiplier, final Boolean fixedResult, final String info) {
         Set<Boolean> flipResults = new HashSet<>();
+        final List<Boolean> coins = new ArrayList<>(); // moxgate: every coin this flip put down, in order
         boolean noCall = sa.hasParam("NoCall");
         boolean choice = true;
         if (fixedResult != null) {
@@ -213,7 +264,9 @@ public class FlipCoinEffect extends SpellAbilityEffect {
             }
 
             for (int i = 0; i < multiplier; i++) {
-                flipResults.add(MyRandom.getRandom().nextBoolean());
+                final boolean coin = MyRandom.getRandom().nextBoolean();
+                coins.add(coin);
+                flipResults.add(coin);
             }
         }
 
@@ -227,6 +280,7 @@ public class FlipCoinEffect extends SpellAbilityEffect {
             outcome = wonOrHeads ? Localizer.getInstance().getMessage("lblWin") : Localizer.getInstance().getMessage("lblLose");
         }
 
+        logCoins(flipper, sa, coins, choice, noCall, result);
         flipper.getGame().fireEvent(new GameEventFlipCoin(flipper.getView(), result, false));
         flipper.getGame().getAction().notifyOfValue(sa, flipper, outcome, null);
 

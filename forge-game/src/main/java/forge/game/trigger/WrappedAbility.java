@@ -7,8 +7,10 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.TreeBasedTable;
 
 import forge.card.mana.ManaCost;
+import forge.game.EventFacts;
 import forge.game.Game;
 import forge.game.GameEntityCounterTable;
+import forge.game.GameLogEntryType;
 import forge.game.ability.AbilityKey;
 import forge.game.ability.ApiType;
 import forge.game.ability.SpellAbilityEffect;
@@ -18,6 +20,7 @@ import forge.game.card.CardDamageTable;
 import forge.game.card.CardState;
 import forge.game.card.CardZoneTable;
 import forge.game.cost.Cost;
+import forge.game.event.GameEventAddLog;
 import forge.game.keyword.Keyword;
 import forge.game.player.Player;
 import forge.game.spellability.Ability;
@@ -406,11 +409,13 @@ public class WrappedAbility extends Ability {
             // recheck "intervening if" conditions and requirements on the triggered objects (e.g. evolve)
             if (!regtrig.checkWith(this, () -> regtrig.requirementsCheck(game)
                     && regtrig.meetsRequirementsOnTriggeredObjects(game, getTriggeringObjects()))) {
+                didNothing("condition"); // moxgate 0081: say why the trigger did nothing
                 return;
             }
         }
 
         if (!regtrig.checkResolvedLimit(getActivatingPlayer())) {
+            didNothing("condition");
             return;
         }
 
@@ -420,6 +425,7 @@ public class WrappedAbility extends Ability {
             String key = regtrig.getParam("ResolvingCheck");
             recheck.put(key, regtrig.getParam(key));
             if (!meetsCommonRequirements(recheck)) {
+                didNothing("condition");
                 return;
             }
         }
@@ -429,11 +435,58 @@ public class WrappedAbility extends Ability {
                 decider = SpellAbilityEffect.getNewChooser(sa, decider);
             }
             if (!decider.getController().confirmTrigger(this)) {
+                // moxgate: a human seat's "no" is worded by the host at its own confirm (it knows Pass All and standing
+                // answers); an AI's "no" had no row at all, so the trigger just stopped.
+                if (decider.getController().isAI()) {
+                    // An AI that cannot pay the cost did not choose anything: the cost row says why nothing happened.
+                    final Cost payCosts = sa.getPayCosts();
+                    if (payCosts != null && !payCosts.isFree() && !payCosts.canPay(sa, decider, true)) {
+                        didNothing("cost");
+                    } else {
+                        declinedRow(decider);
+                    }
+                }
                 return;
             }
         }
 
-        getActivatingPlayer().getController().playSpellAbilityNoStack(sa, false);
+        // moxgate: false = the optional cost was not paid (declined, cancelled, or unpayable, e.g. no creature card to exile)
+        if (!getActivatingPlayer().getController().playSpellAbilityNoStack(sa, false)) {
+            didNothing("cost");
+        }
+    }
+
+    /**
+     * moxgate (owner 2026-11-10): a visible trigger that does nothing says so. Every way a triggered ability is cut short at
+     * resolution is an exit of resolve() above, so this is the one place the row is written. {@code variant} is
+     * {@code condition} (an intervening-if or resolution limit that no longer holds) or {@code cost} (its cost was not paid).
+     */
+    private void didNothing(final String variant) {
+        didNothingRow(getActivatingPlayer(), getHostCard(), variant);
+    }
+
+    /** The one writer of a "didNothing" row (also AbilityUtils.handleUnlessCost, a "you may pay ... if you do" nobody paid). */
+    public static void didNothingRow(final Player who, final Card host, final String variant) {
+        if (who == null || host == null) {
+            return;
+        }
+        // variant "error" (owner-gated wording, 2026-11-11): MagicStack skipped this object because resolving it threw (ThrowRecovery)
+        final boolean error = "error".equals(variant);
+        final String why = "cost".equals(variant) ? "the cost wasn't paid" : "its condition wasn't met";
+        who.getGame().fireEvent(new GameEventAddLog(GameLogEntryType.INFORMATION,
+                error ? host.getName() + " ran into an error and was skipped" : host.getName() + ": " + why + ", so nothing happened",
+                EventFacts.of("didNothing").object(host.getView()).variant(variant).player(who.getView())));
+    }
+
+    /** An AI answered "no" to an optional trigger (the same sentence and facts as the host's row for a human seat). */
+    private void declinedRow(final Player decliner) {
+        final Card host = getHostCard();
+        if (host == null) {
+            return;
+        }
+        decliner.getGame().fireEvent(new GameEventAddLog(GameLogEntryType.INFORMATION,
+                decliner.getName() + " declined " + host.getName() + "'s optional ability",
+                EventFacts.of("declined").object(host.getView()).player(decliner.getView())));
     }
 
     @Override

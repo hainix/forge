@@ -19,6 +19,8 @@ import forge.game.player.PlayerController.FullControlFlag;
 import forge.game.replacement.ReplacementEffect;
 import forge.game.replacement.ReplacementType;
 import forge.game.spellability.SpellAbility;
+import forge.game.staticability.StaticAbility;
+import forge.game.staticability.StaticAbilityMode;
 import forge.game.spellability.SpellAbilityStackInstance;
 import forge.game.trigger.TriggerType;
 import forge.game.zone.Zone;
@@ -460,6 +462,12 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
         }
     }
 
+    /** moxgate 0004: game.getCardState, then the pile component GameAction is seating for a replacement's ask (it is in no zone list). */
+    private static Card cardStateOrSeated(final Game game, final Card c) {
+        final Card found = game.getCardState(c, null);
+        return found != null ? found : game.getAction().getSeatedComponent(c);
+    }
+
     /**
      * <p>
      * changeKnownOriginResolve.
@@ -468,6 +476,17 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
      * @param sa
      *            a {@link forge.game.spellability.SpellAbility} object.
      */
+    /**
+     * moxgate 0081: a Moved replacement that re-issues the entry (Kira Nerys: "enters tapped and attacking") moves the same
+     * object, so the move keeps the enters-with counters an earlier replacement already queued in the first event's table.
+     */
+    private static void carryEntryCounters(final SpellAbility sa, final Map<AbilityKey, Object> moveParams) {
+        if (sa.isReplacementAbility() && ReplacementType.Moved.equals(sa.getReplacementEffect().getMode())
+                && sa.getReplacingObject(AbilityKey.CounterTable) != null) {
+            moveParams.put(AbilityKey.CounterTable, sa.getReplacingObject(AbilityKey.CounterTable));
+        }
+    }
+
     private void changeKnownOriginResolve(final SpellAbility sa) {
         CardCollectionView tgtCards = getTargetCards(sa);
         final Player activator = sa.getActivatingPlayer();
@@ -529,7 +548,10 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
 
         Player chooser = activator;
         if (sa.hasParam("Chooser")) {
-            chooser = AbilityUtils.getDefinedPlayers(hostCard, sa.getParam("Chooser"), sa).get(0);
+            // moxgate: an empty Chooser$ (target-derived, no target) falls back to the activator, who still orders
+            // the cards that do move; throwing here killed the game thread (br-20261103-lllyem).
+            final Player definedChooser = AbilityUtils.getDefinedPlayers(hostCard, sa.getParam("Chooser"), sa).getFirst();
+            chooser = definedChooser != null ? definedChooser : activator;
         }
 
         // CR 401.4
@@ -550,7 +572,7 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                 sa.removeSVar("StaticEffectTimestamp");
             }
 
-            final Card gameCard = game.getCardState(tgtC, null);
+            final Card gameCard = cardStateOrSeated(game, tgtC);
             // gameCard is LKI in that case, the card is not in game anymore
             // or the timestamp did change
             // this should check Self too
@@ -590,6 +612,7 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                     if (ReplacementType.Moved.equals(re.getMode()) && sa.getReplacingObject(AbilityKey.CardLKI) != null) {
                         moveParams.put(AbilityKey.CardLKI, sa.getReplacingObject(AbilityKey.CardLKI));
                     }
+                    carryEntryCounters(sa, moveParams);
                 }
 
                 if (sa.hasParam("Tapped") || sa.isNinjutsu()) {
@@ -609,7 +632,8 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                 }
                 if (sa.hasParam("WithCountersType")) {
                     int cAmount = AbilityUtils.calculateAmount(hostCard, sa.getParamOrDefault("WithCountersAmount", "1"), sa);
-                    GameEntityCounterTable table = new GameEntityCounterTable();
+                    GameEntityCounterTable table = moveParams.containsKey(AbilityKey.CounterTable)
+                            ? (GameEntityCounterTable) moveParams.get(AbilityKey.CounterTable) : new GameEntityCounterTable();
                     moveParams.put(AbilityKey.CounterTable, table);
                     for (String type : sa.getParam("WithCountersType").split(",")) {
                         CounterType cType = CounterType.getType(type);
@@ -621,7 +645,7 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                 if (sa.hasParam("GainControl")) {
                     final String g = sa.getParam("GainControl");
                     Player newController = g.equals("True") ? activator :
-                        AbilityUtils.getDefinedPlayers(hostCard, g, sa).get(0);
+                        AbilityUtils.getDefinedPlayers(hostCard, g, sa).getFirst();
                     if (newController != null) {
                         if (newController != gameCard.getController()) {
                             gameCard.runChangeControllerCommands();
@@ -943,11 +967,10 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                 final List<ZoneType> alt = ZoneType.listValueOf(sa.getParam("OriginAlternative"));
                 CardCollectionView altFetchList = AbilityUtils.filterListByType(player.getCardsIn(alt), sa.getParam("ChangeType"), sa);
 
-                final StringBuilder sb = new StringBuilder();
-                sb.append(Localizer.getInstance().getMessage("lblSearchLibrary")).append(" ");
-                sb.append(altFetchList.size()).append(" ").append(Localizer.getInstance().getMessage("lblCardMatchSearchingTypeInAlternateZones"));
-
-                if (!decider.getController().confirmAction(sa, PlayerActionConfirmMode.ChangeZoneFromAltSource, sb.toString(), null)) {
+                // moxgate 0081: stock appended "N cards match your searching type in Alternate Zones." to this library
+                // question; N is the ALTERNATE zone's count, so it read as the library's ("0 cards match" with a
+                // stocked library). The alternate zone is asked about by name next and the pick lists every candidate.
+                if (!decider.getController().confirmAction(sa, PlayerActionConfirmMode.ChangeZoneFromAltSource, Localizer.getInstance().getMessage("lblSearchLibrary"), null)) {
                     origin.clear();
                 }
                 while (!alt.isEmpty() && origin.size() + alt.size() != 1) {
@@ -999,12 +1022,13 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
             CardCollection fetchList;
             boolean shuffleMandatory = true;
             boolean searchedLibrary = false;
+            boolean searchCounted = false;
             if (defined) {
                 shuffleMandatory = false;
                 fetchList = new CardCollection();
                 String param = chooseFromDef ? "ChooseFromDefined" : "Defined";
                 for (Card c : AbilityUtils.getDefinedCards(source, sa.getParam(param), sa)) {
-                    Card gameCard = game.getCardState(c, null);
+                    Card gameCard = cardStateOrSeated(game, c);
                     if (gameCard != null && c.equalsWithGameTimestamp(gameCard) && !gameCard.isPhasedOut()) {
                         fetchList.add(gameCard);
                     }
@@ -1030,6 +1054,13 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                         // "then shuffle" is mandatory
                         shuffleMandatory = !sa.hasParam("ShuffleNonMandatory");
                         searchedLibrary = false;
+                        // moxgate 0081: a search the rules stopped is said, naming the card that stopped it (br-20261128-xtlbo3).
+                        final Card blocker = searchBlocker(game, decider, player, sa);
+                        game.fireEvent(new GameEventAddLog(GameLogEntryType.INFORMATION,
+                                decider.getName() + " couldn't search a library"
+                                        + (blocker == null ? "" : ": " + blocker.getName()),
+                                EventFacts.of("searchedEmpty").variant("blocked").player(decider.getView())
+                                        .cause(blocker == null ? null : blocker.getView())));
                     }
                 }
             }
@@ -1068,6 +1099,7 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
 
                     // should only count the number of searching player's own library
                     decider.incLibrarySearched();
+                    searchCounted = true;
 
                     handleCastWhileSearching(fetchList, decider);
                 }
@@ -1223,7 +1255,7 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                         String message = Localizer.getInstance().getMessage("lblCancelSearchUpToSelectNumCards", String.valueOf(num));
 
                         if (fetchList.isEmpty() || sa.hasParam("SkipCancelPrompt") ||
-                                decider.getController().confirmAction(sa, PlayerActionConfirmMode.ChangeZoneGeneral, message, null)) {
+                                decider.getController().confirmAction(sa, PlayerActionConfirmMode.ChangeZoneKeepSearching, message, null)) {
                             break;
                         }
                         i--;
@@ -1271,9 +1303,22 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                 chosenCards = new CardCollection(decider.getController().orderMoveToZoneList(chosenCards, destination, sa));
             }
 
+            // moxgate: who answered the choice, before any control that was given only for the search is lifted
+            final PlayerController pickerController = decider.getController();
+            final Player pickerSeat = decider.isControlled() ? decider.getControllingPlayer() : decider;
+
             // remove Controlled While Searching
             if (controlTimestamp != null) {
                 player.removeController(controlTimestamp);
+            }
+
+            // moxgate (Forge Truth E4): the search the engine counted (Player.getLibrarySearched) took
+            // no card. Said here, where the choice is known, instead of leaving every consumer to infer
+            // it from the counter having risen while nothing left a library.
+            if (searchCounted && chosenCards.isEmpty()) {
+                game.fireEvent(new GameEventAddLog(GameLogEntryType.INFORMATION,
+                        decider.getName() + " searched their library and found nothing",
+                        EventFacts.of("searchedEmpty").player(decider.getView())));
             }
 
             if (sa.hasParam("Exactly") && chosenCards.size() < changeNum) {
@@ -1287,6 +1332,8 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
             choices.libraryPos = libraryPos;
             choices.origin = origin;
             choices.destination = destination;
+            choices.pickerSeat = pickerSeat;
+            choices.pickerController = pickerController;
             hiddenChoices.put(player, choices);
         }
 
@@ -1323,23 +1370,27 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
                 }
                 else if (destination.equals(ZoneType.Battlefield)) {
                     moveParams.put(AbilityKey.SimultaneousETB, chosenCards);
+                    carryEntryCounters(sa, moveParams);
                     if (sa.hasParam("Tapped")) {
                         c.setTapped(true);
                     }
                     if (sa.hasParam("GainControl")) {
                         final String g = sa.getParam("GainControl");
                         Player newController = g.equals("True") ? sa.getActivatingPlayer() :
-                                AbilityUtils.getDefinedPlayers(source, g, sa).get(0);
-                        if (newController != c.getController()) {
-                            c.runChangeControllerCommands();
+                                AbilityUtils.getDefinedPlayers(source, g, sa).getFirst();
+                        if (newController != null) { // moxgate: empty GainControl$ defines nobody, keep control as is
+                            if (newController != c.getController()) {
+                                c.runChangeControllerCommands();
+                            }
+                            c.setController(newController, game.getNextTimestamp());
                         }
-                        c.setController(newController, game.getNextTimestamp());
                     }
 
                     if (sa.hasParam("WithCountersType")) {
                         CounterType cType = CounterType.getType(sa.getParam("WithCountersType"));
                         int cAmount = AbilityUtils.calculateAmount(source, sa.getParamOrDefault("WithCountersAmount", "1"), sa);
-                        GameEntityCounterTable table = new GameEntityCounterTable();
+                        GameEntityCounterTable table = moveParams.containsKey(AbilityKey.CounterTable)
+                                ? (GameEntityCounterTable) moveParams.get(AbilityKey.CounterTable) : new GameEntityCounterTable();
                         table.put(player, c, cType, cAmount);
                         moveParams.put(AbilityKey.CounterTable, table);
                     }
@@ -1523,7 +1574,14 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
 
             if (((!ZoneType.Battlefield.equals(destination) && !changeType.isEmpty() && !defined && !changeType.equals("Card"))
                     || (sa.hasParam("Reveal") && !movedCards.isEmpty())) && !sa.hasParam("NoReveal")) {
-                game.getAction().reveal(movedCards, player);
+                // moxgate: cards the decider picked while looking at them need no reveal dialog for the decider
+                // (the log row stays, via revealChosen). A Defined card or an AtRandom pick was not chosen by anyone.
+                final HiddenOriginChoices picked = hiddenChoices.get(player);
+                if (picked.pickerSeat != null && !(defined && !chooseFromDef) && !sa.hasParam("AtRandom")) {
+                    game.getAction().revealChosenBy(movedCards, player, picked.pickerSeat, picked.pickerController);
+                } else {
+                    game.getAction().reveal(movedCards, player);
+                }
             }
 
             if ((origin.contains(ZoneType.Library) && !ZoneType.Library.equals(destination) && shuffleMandatory)
@@ -1575,6 +1633,11 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
         int libraryPos;
         List<ZoneType> origin;
         ZoneType destination;
+        // moxgate: the seat that actually picked the cards (the player controlling the decider when the decider is controlled,
+        // else the decider) and the controller object that answered, both read at choice time: Opposition Agent lifts
+        // its control before the reveal. The picker is not shown a reveal of its own picks.
+        Player pickerSeat;
+        PlayerController pickerController;
     }
 
     private static boolean allowMultiSelect(Player decider, SpellAbility sa) {
@@ -1711,4 +1774,23 @@ public class ChangeZoneEffect extends SpellAbilityEffect {
         return Pair.of(dest1, libPos1);
     }
 
+
+    /** The permanent (or effect) whose static stops {@code decider} searching {@code libraryOwner}'s library, or null.
+     *  Mirrors Player.getSearchableLibrary: a static the player paid to ignore does not count, and the "you can't cause
+     *  you to search your library" keyword (Ashiok) binds only a search of the activator's own library. */
+    private static Card searchBlocker(final Game game, final Player decider, final Player libraryOwner, final SpellAbility sa) {
+        final boolean own = libraryOwner.equals(sa.getActivatingPlayer());
+        for (final Card c : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+            for (final StaticAbility st : c.getStaticAbilities()) {
+                final String add = st.getParam("AddKeyword");
+                if (add != null && st.checkConditions(StaticAbilityMode.Continuous)
+                        && !st.getIgnoreEffectPlayers().contains(decider)
+                        && (add.contains("CantSearchLibrary") || (own && add.contains("can't cause you to search")))
+                        && decider.isValid(st.getParam("Affected"), c.getController(), c, st)) {
+                    return c;
+                }
+            }
+        }
+        return null;
+    }
 }

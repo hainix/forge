@@ -263,6 +263,10 @@ public class DiscardEffect extends SpellAbilityEffect {
                 // Reveal/Look modes disclose dPHand to the chooser; non-valid revealed cards should remain visible during the choice.
                 final boolean revealed = mode.startsWith("Reveal") || mode.startsWith("Look");
                 final CardCollectionView visibleToChooser = revealed ? dPHand : validCards;
+                if (max == 0 && validCards.isEmpty()) {
+                    // moxgate patch 0081: nothing in the revealed hand is valid, so the chooser is never asked. Say so.
+                    chooser.getController().notifyNoValidChoice(sa);
+                }
                 toBeDiscarded = max == 0 ? CardCollection.EMPTY : chooser.getController().chooseCardsToDiscardFrom(p, sa, validCards, min, max, visibleToChooser);
 
                 if (toBeDiscarded.isEmpty()) {

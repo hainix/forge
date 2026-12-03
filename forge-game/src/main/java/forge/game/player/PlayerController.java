@@ -99,7 +99,8 @@ public abstract class PlayerController {
     public final SpellAbility getAbilityToPlay(final Card hostCard, final List<SpellAbility> abilities) { return getAbilityToPlay(hostCard, abilities, null); }
     public abstract SpellAbility getAbilityToPlay(Card hostCard, List<SpellAbility> abilities, ITriggerEvent triggerEvent);
 
-    public abstract void playSpellAbilityNoStack(SpellAbility effectSA, boolean mayChoseNewTargets);
+    /** moxgate: true when the ability's cost was paid and it resolved (false: declined, cancelled or unpayable). */
+    public abstract boolean playSpellAbilityNoStack(SpellAbility effectSA, boolean mayChoseNewTargets);
     public abstract List<SpellAbility> orderSimultaneousSa(List<SpellAbility> activePlayerSAs);
     public abstract void orderAndPlaySimultaneousSa(List<SpellAbility> activePlayerSAs);
 
@@ -203,6 +204,13 @@ public abstract class PlayerController {
         reveal(cards, zone, owner, null, true);
     }
     public abstract void reveal(CardCollectionView cards, ZoneType zone, Player owner, String messagePrefix, boolean addMsgSuffix);
+    /**
+     * moxgate: these cards were just revealed, and this player is the one who chose them while looking at
+     * them (a search, a pick from their hand), so they already know them. Nothing to show by default; a
+     * controller that keeps a game log may still record the reveal without opening a dialog.
+     */
+    public void revealChosen(CardCollectionView cards, ZoneType zone, Player owner, String messagePrefix, boolean addMsgSuffix) {
+    }
     public final void reveal(List<CardView> cards, ZoneType zone, PlayerView owner, String messagePrefix) {
         reveal(cards, zone, owner, null, true);
     }
@@ -215,6 +223,24 @@ public abstract class PlayerController {
 
     /** Shows message to player to reveal chosen cardName, creatureType, number etc. AI must analyze API to understand what that is */
     public abstract void notifyOfValue(SpellAbility saSource, GameObject realtedTarget, String value);
+
+    /**
+     * moxgate patch 0081: an effect that was about to let this player choose a card found NOTHING valid to choose from
+     * (a reveal-and-choose whose DiscardValid matches no card in the revealed hand) and so never asks. Nobody else
+     * learns it, and a silent resolution reads as "it didn't work"; the seat that would have chosen is told. A no-op
+     * for every controller that has nothing to say (the AI), overridden by the web seat.
+     */
+    public void notifyNoValidChoice(SpellAbility sa) {
+    }
+
+    /**
+     * moxgate patches 0081/0047: a Play effect (cascade, discover, "you may cast it without paying its mana cost") dropped
+     * {@code card} because it offers no spell this player can cast (a ValidSA filter left nothing, or a picked card had no
+     * option). Nobody else learns it, and the card simply stays where it was. The seat is told only when the web host can name a
+     * reason it owes the player (an additional cost it cannot pay); a no-op for every controller that has nothing to say.
+     */
+    public void notifyPlayCardNotCastable(SpellAbility playSa, Card card) {
+    }
 
     public abstract ImmutablePair<CardCollection, CardCollection> arrangeForScry(CardCollection topN);
     public abstract ImmutablePair<CardCollection, CardCollection> arrangeForSurveil(CardCollection topN);

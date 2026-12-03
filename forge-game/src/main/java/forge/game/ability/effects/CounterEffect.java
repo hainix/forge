@@ -1,6 +1,7 @@
 package forge.game.ability.effects;
 
 import com.google.common.collect.Lists;
+import forge.game.EventFacts;
 import forge.game.Game;
 import forge.game.GameLogEntryType;
 import forge.game.ability.AbilityKey;
@@ -215,8 +216,12 @@ public class CounterEffect extends SpellAbilityEffect {
             Card toBeDestroyed = new CardCopyService(aff).copyCard(true);
 
             game.getTriggerHandler().setSuppressAllTriggers(true);
-            boolean destroyed = game.getAction().destroy(toBeDestroyed, tgtSA, !noRegen, testParams);
-            game.getTriggerHandler().setSuppressAllTriggers(false);
+            boolean destroyed;
+            try { // moxgate 0081: released in a finally; a leaked suppress-all silences every trigger for the rest of the game
+                destroyed = game.getAction().destroy(toBeDestroyed, tgtSA, !noRegen, testParams);
+            } finally {
+                game.getTriggerHandler().setSuppressAllTriggers(false);
+            }
 
             if (destroyed) {
                 willDestroyCondition = true; // this should pick up replacement effects replacing Destroy
@@ -256,6 +261,17 @@ public class CounterEffect extends SpellAbilityEffect {
             return false;
         }
         game.getStack().remove(si);
+
+        // moxgate (Forge Truth E4): say so, as an event whose facts name the countered object and
+        // the counterspell, instead of leaving every consumer to infer it from the removal event.
+        final Card counterCause = srcSA.getHostCard() != null && srcSA.getHostCard().getId() != c.getId()
+                ? srcSA.getHostCard() : null;
+        game.fireEvent(new GameEventAddLog(GameLogEntryType.INFORMATION,
+                counterCause == null ? c.getName() + " was countered"
+                        : c.getName() + " was countered by " + counterCause.getName(),
+                EventFacts.of("countered").object(c.getView())
+                        .cause(counterCause == null ? null : counterCause.getView())
+                        .player(c.getController() == null ? null : c.getController().getView())));
 
         // if the target card on stack was a spell with Bestow, then unbestow it
         c.unanimateBestow();

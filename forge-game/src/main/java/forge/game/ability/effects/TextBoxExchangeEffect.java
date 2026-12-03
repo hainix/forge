@@ -4,9 +4,11 @@ import com.google.common.collect.Lists;
 
 import forge.GameCommand;
 import forge.game.Game;
+import forge.game.GameLogEntryType;
 import forge.game.ability.SpellAbilityEffect;
 import forge.game.card.Card;
 import forge.game.card.CardState;
+import forge.game.event.GameEventAddLog;
 import forge.game.event.GameEventCardStatsChanged;
 import forge.game.keyword.KeywordInterface;
 import forge.game.replacement.ReplacementEffect;
@@ -93,6 +95,14 @@ public class TextBoxExchangeEffect extends SpellAbilityEffect {
 
         game.fireEvent(new GameEventCardStatsChanged(c1));
         game.fireEvent(new GameEventCardStatsChanged(c2));
+        // moxgate 0081: say WHICH cards swapped (stock logs only the ability's fixed reminder text, with no card)
+        game.fireEvent(new GameEventAddLog(GameLogEntryType.STACK_RESOLVE,
+                logName(c1) + " exchanged text boxes with " + logName(c2) + ".", host));
+    }
+
+    /** A card's name for a public log row; a face-down card is not named. */
+    private static String logName(final Card c) {
+        return c.isFaceDown() ? "a face-down creature" : c.getName();
     }
 
     private static void swapTextBox(final Card to, final TextBoxData from, final long ts) {

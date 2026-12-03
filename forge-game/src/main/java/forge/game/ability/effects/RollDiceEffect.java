@@ -135,24 +135,35 @@ public class RollDiceEffect extends SpellAbilityEffect {
         if (amount == 0) {
             return 0;
         }
+        // moxgate 0081: one roll is at most EngineLimits.REPEATS_PER_EFFECT dice (read here, where a roll really happens)
+        amount = forge.game.EngineLimits.repeats(player.getGame(), amount);
 
         Map<Player, Integer> ignoreChosenMap = Maps.newHashMap();
         Set<Card> dicePTExchanges = new HashSet<>();
 
         final Map<AbilityKey, Object> repParams = AbilityKey.mapFromAffected(player);
         List<Integer> ignored = new ArrayList<>();
+        List<Integer> rerolled = new ArrayList<>(); // moxgate: the dice a reroll replaced
         List<Integer> naturalRolls = rollAction(amount, sides, ignore, rollsResult, ignored, ignoreChosenMap, dicePTExchanges, player, repParams);
 
         if (sa != null && sa.hasParam("UseHighestRoll")) {
+            // moxgate: the dice that are not the highest are ignored; name them in the roll row like any other ignored die
+            ignored.addAll(naturalRolls.subList(0, naturalRolls.size() - 1));
             naturalRolls.subList(0, naturalRolls.size() - 1).clear();
         }
 
         // Reroll Phase:
         String monitorKeyword = "Once each turn, you may pay {1} to reroll one or more dice you rolled.";
         CardCollection canRerollDice = getRerollCards(player, monitorKeyword);
+        // moxgate 0081: a controller that names dice to reroll but does not pay (the stock AI pays nothing) was asked the same
+        // question for ever (r1 runaway s3931, 2026-12-03). A selection that was named and not paid for is not offered again.
+        Set<List<Integer>> declinedRerolls = new HashSet<>();
         while (!canRerollDice.isEmpty()) {
             List<Integer> diceToReroll = player.getController().chooseDiceToReroll(naturalRolls);
             if (diceToReroll.isEmpty()) {break;}
+            List<Integer> rerollKey = new ArrayList<>(diceToReroll);
+            Collections.sort(rerollKey);
+            if (declinedRerolls.contains(rerollKey)) {break;}
 
             String message = Localizer.getInstance().getMessage("lblChooseRerollCard");
             Card c = player.getController().chooseSingleEntityForEffect(canRerollDice, sa, message, null);
@@ -165,6 +176,7 @@ public class RollDiceEffect extends SpellAbilityEffect {
             if (paid) {
                 for (Integer roll : diceToReroll) {
                     naturalRolls.remove(roll);
+                    rerolled.add(roll);
                 }
                 int amountToReroll = diceToReroll.size();
                 List<Integer> rerolls = rollAction(amountToReroll, sides, 0, null, ignored, Maps.newHashMap(), dicePTExchanges, player, repParams);
@@ -172,6 +184,8 @@ public class RollDiceEffect extends SpellAbilityEffect {
                 activationsThisTurn += 1;
                 c.setSVar("ModsThisTurn", "Number$" + activationsThisTurn);
                 canRerollDice.remove(c);
+            } else {
+                declinedRerolls.add(rerollKey);
             }
         }
 
@@ -182,11 +196,18 @@ public class RollDiceEffect extends SpellAbilityEffect {
         String nightShiftKeyword = "After you roll a die, you may pay 1 life. If you do, increase or decrease the result by 1. Do this only once each turn.";
         List<Card> canIncrementDice = getIncrementCards(player, xenoKeyword, nightShiftKeyword);
         boolean hasBeenModified = false;
+        // moxgate 0081: the same guard for the modification phase. A card left the candidate list only when its cost was PAID,
+        // and a die was offered again after nothing was paid, so a controller that names a die and declines (the stock AI:
+        // payCostDuringRoll is false, chooseRollToModify never null) asked for ever: Night Shift of the Living Dead on an AI seat
+        // spun a Commander game's worker for 180 s at 3.5 GiB/s (r1 runaway s3931, 2026-12-03). A declined card is not offered for
+        // this die again, and a die value that every card declined is not offered again at all.
+        Set<Integer> declinedRolls = new HashSet<>();
 
         if (!canIncrementDice.isEmpty()) {
             do {
                 rollToModify = player.getController().chooseRollToModify(naturalRolls);
                 if (rollToModify == null) {break;}
+                if (declinedRolls.contains(rollToModify)) {break;}
 
                 boolean modified = false;
                 DieRollResult dieResult = new DieRollResult(rollToModify, rollToModify);
@@ -212,8 +233,13 @@ public class RollDiceEffect extends SpellAbilityEffect {
                         activationsThisTurn += 1;
                         c.setSVar("ModsThisTurn", "Number$" + activationsThisTurn);
                         canIncrementThisRoll.remove(c);
+                    } else {
+                        canIncrementThisRoll.remove(c);
                     }
                 } while (!canIncrementThisRoll.isEmpty());
+                if (!modified) {
+                    declinedRolls.add(rollToModify);
+                }
                 if (modified) {
                     dieResult.setModifiedValue(rollToModify);
                     resultsList.add(dieResult);
@@ -270,6 +296,10 @@ public class RollDiceEffect extends SpellAbilityEffect {
             if (!ignored.isEmpty()) {
                 sb.append("\r\n").append(Localizer.getInstance().getMessage("lblIgnoredRolls",
                         StringUtils.join(ignored, ", ")));
+            }
+            if (!rerolled.isEmpty()) {
+                // moxgate: the values a reroll threw away (Monitor Monitor), so the row shows every die that was rolled
+                sb.append("\r\n").append("Rerolled: ").append(StringUtils.join(rerolled, ", "));
             }
             if (hasBeenModified) {
                 sb.append("\r\n").append(Localizer.getInstance().getMessage("lblNaturalRolls",
@@ -422,6 +452,8 @@ public class RollDiceEffect extends SpellAbilityEffect {
             default:
                 break;
         }
+        // moxgate 0081: at most EngineLimits.REPEATS_PER_EFFECT dice in one roll, after any replacement that adds dice
+        amount = forge.game.EngineLimits.repeats(player.getGame(), amount);
 
         List<Integer> naturalRolls = (rollsResult == null ? new ArrayList<>() : rollsResult);
         List<Integer> rolled = new ArrayList<>();
