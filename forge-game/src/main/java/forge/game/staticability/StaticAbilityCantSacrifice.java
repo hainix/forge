@@ -7,9 +7,13 @@ import forge.game.zone.ZoneType;
 
 public class StaticAbilityCantSacrifice {
 
+    // moxgate 0077: see StaticModeIndex.
+    private static final StaticModeIndex.Spec SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.CantSacrifice);
+
     public static boolean cantSacrifice(final Card card, final SpellAbility cause, final boolean effect)  {
         final Game game = card.getGame();
-        for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+        for (final Card ca : StaticModeIndex.sources(game, SOURCES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.CantSacrifice)) {
                     continue;

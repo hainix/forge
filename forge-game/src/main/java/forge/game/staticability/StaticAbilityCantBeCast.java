@@ -20,8 +20,8 @@ package forge.game.staticability;
 import java.util.List;
 
 import forge.game.Game;
+import forge.game.RefusalReasonSink;
 import forge.game.card.Card;
-import forge.game.card.CardCollection;
 import forge.game.card.CardLists;
 import forge.game.card.CardUtil;
 import forge.game.player.Player;
@@ -33,23 +33,34 @@ import forge.game.zone.ZoneType;
  */
 public class StaticAbilityCantBeCast {
 
+    // moxgate 0077: see StaticModeIndex.
+    private static final StaticModeIndex.Spec CANT_BE_CAST_SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.CantBeCast);
+    private static final StaticModeIndex.Spec CANT_BE_ACTIVATED_SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.CantBeActivated);
+    private static final StaticModeIndex.Spec CANT_PLAY_LAND_SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.CantPlayLand);
+
     public static boolean cantBeCastAbility(final SpellAbility spell, final Card card, final Player activator) {
         card.setCastSA(spell);
 
         final Game game = activator.getGame();
-        final CardCollection allp = new CardCollection(game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES));
-        allp.add(card);
-        for (final Card ca : allp) {
+        boolean found = false;
+        for (final Card ca : StaticModeIndex.sourcesPlus(game, CANT_BE_CAST_SOURCES, card)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.CantBeCast)) {
                     continue;
                 }
                 if (applyCantBeCastAbility(stAb, spell, card, activator)) {
-                    return true;
+                    RefusalReasonSink.note("cantBeCast", stAb.getHostCard(), stAb);
+                    if (!RefusalReasonSink.exhaustive()) {
+                        return true;
+                    }
+                    found = true;
                 }
             }
         }
-        return false;
+        return found;
     }
 
     public static boolean cantBeActivatedAbility(final SpellAbility spell, final Card card, final Player activator) {
@@ -57,32 +68,42 @@ public class StaticAbilityCantBeCast {
             return false;
         }
         final Game game = activator.getGame();
-        for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+        boolean found = false;
+        for (final Card ca : StaticModeIndex.sources(game, CANT_BE_ACTIVATED_SOURCES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.CantBeActivated)) {
                     continue;
                 }
                 if (applyCantBeActivatedAbility(stAb, spell, card, activator)) {
-                    return true;
+                    RefusalReasonSink.note("cantBeActivated", stAb.getHostCard(), stAb);
+                    if (!RefusalReasonSink.exhaustive()) {
+                        return true;
+                    }
+                    found = true;
                 }
             }
         }
-        return false;
+        return found;
     }
 
     public static boolean cantPlayLandAbility(final SpellAbility spell, final Card card, final Player activator) {
         final Game game = activator.getGame();
-        for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+        boolean found = false;
+        for (final Card ca : StaticModeIndex.sources(game, CANT_PLAY_LAND_SOURCES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.CantPlayLand)) {
                     continue;
                 }
                 if (applyCantPlayLandAbility(stAb, card, activator)) {
-                    return true;
+                    RefusalReasonSink.note("cantPlayLand", stAb.getHostCard(), stAb);
+                    if (!RefusalReasonSink.exhaustive()) {
+                        return true;
+                    }
+                    found = true;
                 }
             }
         }
-        return false;
+        return found;
     }
 
     /**
