@@ -46,6 +46,7 @@ import forge.util.TextUtil;
 import java.util.*;
 import java.util.Map.Entry;
 import java.util.concurrent.LinkedBlockingDeque;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
@@ -81,6 +82,27 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
     private final List<SpellAbility> thisTurnCast = Lists.newArrayList();
     private List<Card> lastTurnCast = Lists.newArrayList();
     private final List<SpellAbility> thisTurnActivated = Lists.newArrayList();
+    /**
+     * moxgate 0030: distinct history copies kept per ability per turn. A loop run (the host's loop shortcut runs up to
+     * 1,000,000 passes) activated one ability thousands of times a turn, and every activation kept its own LKI copy for the
+     * rest of the turn: 2026-11-26 r1, 14,794 records pinned ~10 GB until the heap gate refused every new game. Past this
+     * many copies of one ability, later activations reuse the newest copy: {@link #getAbilityActivatedThisTurn()} keeps
+     * one entry per activation (counts stay exact) and every "this turn" filter reads a copy of that same ability.
+     */
+    public static final int HISTORY_COPIES_PER_ABILITY = 8;
+    /** moxgate 0030: per (host card id, ability id) this turn: how many copies were made and the newest one. */
+    private static final class HistoryCopies {
+        int made;
+        SpellAbility newest;
+    }
+    private final Map<Long, HistoryCopies> historyCopies = new HashMap<>();
+    /**
+     * moxgate 0030: the budget behind {@link #thisTurnCast} (forge.game.TurnHistory). Storm and every "spells cast this
+     * turn" read count entries, so each cast stays one entry; the first {@link TurnHistory#COPIES_PER_KEY} casts of one card
+     * id in a turn get a record of their own, later casts reuse the newest record of that card (2026-11-26 r1: a cast
+     * record carries whole-board snapshots, and a loop recast one card thousands of times a turn).
+     */
+    private final TurnHistory<SpellAbility> castHistory = new TurnHistory<>();
 
     private SpellAbility curResolving = null;
     private final Map<Integer, Integer> triggerRepeats = new HashMap<>();
@@ -89,8 +111,73 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
 
     private final Game game;
 
+    // moxgate patch 0030: upstream's repeat count for a mandatory trigger that keeps coming back before anyone acts (a CR 104.4b
+    // draw; MAX_TRIGGER_REPEATS and triggerRepeats, declared above) is extended by the fills below. Upstream's own
+    // isRepeatingTrigger / clearTriggerRepeats are replaced by ours further down, so there is exactly one guard.
+    // moxgate fill (a): a trigger id counts at most once per resolution epoch, so a simultaneous batch
+    // (60 creatures entering under one Soul Warden) is ONE repeat, not sixty.
+    private int resolutionEpoch = 0;
+    private final Map<Integer, Integer> lastCountedEpoch = new HashMap<>();
+    // moxgate fill (b): a coarse lifetime count per trigger id that life loss does NOT clear, so a
+    // loop that drains life every cycle (Exquisite Blood + Marauding Blight-Priest at 1,000,000 life)
+    // still ends. Cleared by a non-trigger add, MagicStack.reset and an empty stack, never by life loss.
+    private static final int MAX_LIFETIME_TRIGGER_REPEATS = 1000;
+    private final Map<Integer, Integer> lifetimeTriggerRepeats = new HashMap<>();
+    // moxgate 0030 (loop feature complete, Task B): a PLAYER-DIRECTED loop run (the host's runner live for a seat, accepted by
+    // the table) is bounded by its own count, goal, wall clock and the stack-depth guard below, so neither repeat count
+    // may draw it (a 10,000-pass trigger-only run is legitimate; the 1000 lifetime cap is for AI and accidental loops).
+    // The host installs a supplier that READS the live runner state, never a flag: a run that dies by a throw must not
+    // leave the guard off. Default: never exempt.
+    private volatile BooleanSupplier playerDirectedLoop = () -> false;
+
+    public final void setPlayerDirectedLoop(final BooleanSupplier live) {
+        playerDirectedLoop = live == null ? () -> false : live;
+    }
+
+    /** True while the host says a player-directed loop run is live; a throwing supplier reads as false (the guard stays on). */
+    public final boolean isPlayerDirectedLoop() {
+        try {
+            return playerDirectedLoop.getAsBoolean();
+        } catch (final RuntimeException e) {
+            return false;
+        }
+    }
+    // moxgate progress rule (patch 0030, br-20261026-ul43yy): the soft count above only counts while the game makes
+    // no progress. Progress = a NEW RECORD LOW, since the count began, of any of these finite measures: the number
+    // of non-trigger objects (cast spells, activated abilities) on the stack, the stack depth at this trigger's own
+    // adds (triggers included: a pile of landfall triggers resolving one by one is progress, br-20261105-eilm2y), any
+    // player's library size, any player's life total. A new record low resets the soft count (never the lifetime
+    // count). The baseline is captured when counting starts and cleared wherever the counts are cleared.
+    private boolean progressBaselineSet = false;
+    private int minNonTriggerOnStack = 0;
+    // The depth record is kept PER trigger id: the pile being built (56 landfall triggers going on one by one at
+    // depth 0, 1, 2 ...) must not set a low that the repeating trigger's own adds (at depth 55, 54 ...) can never beat.
+    private final Map<Integer, Integer> minStackDepthById = new HashMap<>();
+    // ... and its last add's depth: a jump of MAX_TRIGGER_REPEATS or more is a batch of new triggers (more lands entering under the
+    // Swarms), a new pile whose own drain starts a fresh record (br-20261129-6ntaqm); the old low could not be beaten inside the cap.
+    private final Map<Integer, Integer> lastStackDepthById = new HashMap<>();
+    private final Map<Integer, Integer> minLifeSeen = new HashMap<>();
+    private final Map<Integer, Integer> minLibrarySeen = new HashMap<>();
+
+    // moxgate patch 0030 (loops lane): per-turn (activator, host NAME, ability description) activation
+    // counts, the engine state behind the AI's run-away cap (ComputerUtil.activationCapReached).
+    private final ActivationCapTracker activationCaps = new ActivationCapTracker();
+
+    public ActivationCapTracker getActivationCaps() {
+        return activationCaps;
+    }
+
+    // moxgate 0030 (owner 2026-11-11: one throw must not end the game): per-game containment of a RuntimeException thrown by
+    // a single game action; off until the host enables it. Asked by resolveStack below and by PhaseHandler's AI decisions.
+    private final ThrowRecovery throwRecovery;
+
+    public final ThrowRecovery throwRecovery() {
+        return throwRecovery;
+    }
+
     public MagicStack(Game gameState) {
         game = gameState;
+        throwRecovery = new ThrowRecovery(gameState);
     }
 
     public final boolean isFrozen() {
@@ -105,18 +192,32 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
     public void resetMaxDistinctSources() { maxDistinctSources = 0; }
 
     public final void reset() {
+        // moxgate 0030 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(game);
+        epoch_.enter();
+        try {
         simultaneousStackEntryList.clear();
         frozen = false;
         primaryAbility = null;
         lastTurnCast.clear();
         thisTurnCast.clear();
+        castHistory.clear();
         thisTurnActivated.clear();
+        historyCopies.clear();
         curResolving = null;
         triggerRepeats.clear();
+        lifetimeTriggerRepeats.clear();
+        lastCountedEpoch.clear();
+        clearProgressBaseline();
+        activationCaps.clear();
         illegalAdditions.clear();
         frozenStack.clear();
         clearUndoStack();
         clear();
+
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final boolean isSplitSecondOnStack() {
@@ -213,7 +314,12 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
     }
 
     public final void add(SpellAbility sp, SpellAbilityStackInstance si, int id) {
+        // moxgate 0030 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(game);
+        epoch_.enter();
+        try {
         final Card source = sp.getHostCard();
+        sp.setDilemmaFacedBy(null); // moxgate 0030: a cast on the stack is final, so a later rollback of this object un-faces nothing (CR 700.17)
 
         // if activating player slips through the cracks, assign activating
         // Player to the controller here
@@ -225,9 +331,14 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
 
         // Stop infinite loop. E.g. Scalelord Reckoner mirrormatch with only triggering targets is a draw.
         // CR 104.4b the same goes for a mandatory trigger that keeps coming back before the stack clears
-        if (game.getStack().size() > 999 || (si == null && isRepeatingTrigger(sp))) {
+        final boolean stackTooDeep = game.getStack().size() > 999;
+        if (stackTooDeep || (si == null && isRepeatingTrigger(sp))) {
+            // Moxgate: name the cause; the log used to say every player "has accepted that the game is a draw".
+            final String drawCause = stackTooDeep
+                    ? "Game drawn: the stack reached 1,000 objects (loop guard)"
+                    : "Game drawn: a mandatory trigger kept repeating (loop guard)";
             for (Player p : game.getPlayers()) {
-                p.intentionalDraw();
+                p.intentionalDraw(drawCause);
             }
             game.setGameOver(GameEndReason.Draw);
             return;
@@ -239,6 +350,10 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
         if (sp.isManaAbility()) {
             // this can matter, if e.g. Vhal, Candlekeep Researcher toughness changes from tapping
             game.getAction().checkStaticAbilities();
+
+            // moxgate 0151: the activation is counted and its cast triggers held AFTER the mana is made, so a mana ability the
+            // player took back at its color / combination prompt (TakeBack) leaves no count or trigger behind.
+            AbilityUtils.resolve(sp);
 
             if (!sp.isCopied() && !sp.isTrigger()) {
                 // Copied abilities aren't activated, so they shouldn't change these values
@@ -252,8 +367,6 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             if (sp.isActivatedAbility()) {
                 game.getTriggerHandler().runTrigger(TriggerType.AbilityCast, runParams, true);
             }
-
-            AbilityUtils.resolve(sp);
 
             runParams = AbilityKey.mapFromCard(source);
             runParams.put(AbilityKey.SpellAbility, sp);
@@ -324,6 +437,16 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             System.out.println(sp.getHostCard().getName() + " - activatingPlayer not set before adding to stack.");
         }
 
+        // moxgate patch 0030 (loops lane): count what the stack actually saw -- spells cast, activated
+        // abilities and OPTIONAL triggers the AI said yes to -- by (activator, host name, description),
+        // for the AI's run-away cap. Mandatory triggers are bounded by isRepeatingTrigger.
+        if (!sp.isCopied() && (sp.isSpell() || sp.isActivatedAbility() || (sp.isTrigger() && sp.isOptionalTrigger()))) {
+            // An AI activation also hands over the game state, for the proven-no-op count: the same key found
+            // in the same state again means the previous activation changed nothing.
+            activationCaps.record(ActivationCapTracker.key(activator, source, sp.getDescription()), activator,
+                    activator != null && activator.getController().isAI() ? () -> GameStateFingerprint.of(game) : null);
+        }
+
         if (sp.isSpell() && sp.getMayPlay() != null && sp.getMayPlay().hasParam("ReplaceGraveyard")) {
             PlayEffect.addReplaceGraveyardEffect(sp.getHostCard(), sp.getMayPlay().getHostCard(), sp, sp, sp.getMayPlay().getParam("ReplaceGraveyard"));
         }
@@ -359,7 +482,7 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
         if (sp.isSpell() && !sp.isCopied()) {
             final Card lki = sp.equals(source.getCastSA()) ? source.getCastSA().getHostCard() : CardCopyService.getLKICopy(source);
             runParams.put(AbilityKey.CardLKI, lki);
-            thisTurnCast.add(sp.equals(source.getCastSA()) ? source.getCastSA() : sp.copy(lki, true));
+            thisTurnCast.add(castRecord(sp, source, lki));
             sp.getActivatingPlayer().addSpellCastThisTurn();
 
             // Add expend mana
@@ -499,6 +622,119 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             // This is a bit of a hack that forces the update of externally activatable cards in flashback zone (e.g. Lightning Storm).
             game.getPlayers().forEach(Player::updateFlashbackForView);
         }
+    
+        } finally {
+            epoch_.exit();
+        }
+    }
+
+    private boolean isRepeatingTrigger(final SpellAbility sp) {
+        if (!sp.isTrigger()) {
+            // a player did something
+            triggerRepeats.clear();
+            lifetimeTriggerRepeats.clear();
+            lastCountedEpoch.clear();
+            clearProgressBaseline();
+        }
+        if (!sp.isMandatory()) {
+            return false;
+        }
+        final int id = sp.getSourceTrigger();
+        for (final SpellAbilityStackInstance si : stack) {
+            if (si.isStateTrigger(id)) {
+                return false;
+            }
+        }
+        // moxgate 0030 (Task B): a player-directed run counts nothing, so nothing is left over when it ends
+        if (isPlayerDirectedLoop()) {
+            return false;
+        }
+        // moxgate progress rule: a repeat only counts toward the soft cap while nothing records a new low
+        if (recordsNewLow(id)) {
+            triggerRepeats.clear();
+        }
+        // moxgate fill (a): at most one count per id per resolution epoch
+        final Integer seen = lastCountedEpoch.put(id, resolutionEpoch);
+        if (seen != null && seen == resolutionEpoch) {
+            return false;
+        }
+        // moxgate fill (b): the lifetime count also covers targeted mandatory triggers (Sanguine Bond)
+        if (lifetimeTriggerRepeats.merge(id, 1, Integer::sum) > MAX_LIFETIME_TRIGGER_REPEATS) {
+            return true;
+        }
+        if (sp.usesTargeting()) {
+            return false;
+        }
+        return triggerRepeats.merge(id, 1, Integer::sum) > MAX_TRIGGER_REPEATS;
+    }
+
+    public final void clearTriggerRepeats() {
+        triggerRepeats.clear();
+        clearProgressBaseline();
+    }
+
+    private void clearProgressBaseline() {
+        progressBaselineSet = false;
+        minNonTriggerOnStack = 0;
+        minStackDepthById.clear();
+        lastStackDepthById.clear();
+        minLifeSeen.clear();
+        minLibrarySeen.clear();
+    }
+
+    /**
+     * moxgate progress rule: true when the game just reached a NEW RECORD LOW, since the baseline was captured (the
+     * first counted repeat after the counts were last cleared), of the non-trigger objects on the stack, the stack
+     * depth AT THIS TRIGGER'S OWN ADDS (triggers included), any player's library size or any player's life total.
+     * All four are finite, so a loop that keeps setting records ends by itself; a loop that never does (gain 2, lose
+     * 1; a trigger that re-adds itself at the same depth) is not making progress however often it repeats. The first
+     * call only captures the baseline.
+     */
+    private boolean recordsNewLow(final int triggerId) {
+        boolean record = false;
+        int nonTrigger = 0;
+        for (final SpellAbilityStackInstance si : stack) {
+            if (!si.getSpellAbility().isTrigger()) {
+                nonTrigger++;
+            }
+        }
+        if (progressBaselineSet && nonTrigger < minNonTriggerOnStack) {
+            record = true;
+        }
+        if (!progressBaselineSet || nonTrigger < minNonTriggerOnStack) {
+            minNonTriggerOnStack = nonTrigger;
+        }
+        // moxgate 0030 (br-20261105-eilm2y): a stack made only of triggers (56 landfall triggers, one lifegain
+        // trigger per resolution) shrinks by one per cycle, which the non-trigger count above never sees.
+        final int depth = stack.size();
+        final Integer lowDepth = minStackDepthById.get(triggerId);
+        final Integer lastDepth = lastStackDepthById.put(triggerId, depth);
+        if (lowDepth == null || depth < lowDepth || depth - lastDepth >= MAX_TRIGGER_REPEATS) {
+            record |= lowDepth != null;
+            minStackDepthById.put(triggerId, depth);
+        }
+        for (final Player p : game.getPlayers()) {
+            final int life = p.getLife();
+            final Integer lowLife = minLifeSeen.get(p.getId());
+            if (lowLife == null || life < lowLife) {
+                record |= lowLife != null;
+                minLifeSeen.put(p.getId(), life);
+            }
+            final int library = p.getZone(ZoneType.Library).size();
+            final Integer lowLibrary = minLibrarySeen.get(p.getId());
+            if (lowLibrary == null || library < lowLibrary) {
+                record |= lowLibrary != null;
+                minLibrarySeen.put(p.getId(), library);
+            }
+        }
+        progressBaselineSet = true;
+        return record;
+    }
+
+    /** moxgate fill (b): the empty-stack companion of {@link #clearTriggerRepeats()}. */
+    public final void clearLifetimeTriggerRepeats() {
+        lifetimeTriggerRepeats.clear();
+        lastCountedEpoch.clear();
     }
 
     /**
@@ -565,27 +801,6 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
         return getIllegalAdditionCount(c) >= MAX_ILLEGAL_ADDITIONS_PER_TURN;
     }
 
-    private boolean isRepeatingTrigger(final SpellAbility sp) {
-        if (!sp.isTrigger()) {
-            // a player did something
-            triggerRepeats.clear();
-        }
-        if (!sp.isMandatory() || sp.usesTargeting()) {
-            return false;
-        }
-        final int id = sp.getSourceTrigger();
-        for (final SpellAbilityStackInstance si : stack) {
-            if (si.isStateTrigger(id)) {
-                return false;
-            }
-        }
-        return triggerRepeats.merge(id, 1, Integer::sum) > MAX_TRIGGER_REPEATS;
-    }
-
-    public final void clearTriggerRepeats() {
-        triggerRepeats.clear();
-    }
-
     private void recordUndoableActions(SpellAbility sa) {
         Player activator = sa.getActivatingPlayer();
         // either push onto or clear undo stack based on whether SA is undoable
@@ -617,13 +832,21 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
         if (sa.undo()) {
             clearUndoStack(sa);
             new ManaRefundService(sa).refundManaPaid();
-        } else {
-            clearUndoStack(sa);
-            for (Mana pay : sa.getPayingMana()) {
-                clearUndoStack(pay.getManaAbility().getSourceSA());
-            }
+            return true;
         }
-        return true;
+        // moxgate: the declined branch used to fall through to `return true` — an undo
+        // primitive reporting success it did not perform (SpellAbility.undo() bails when
+        // ManaPool.accountFor cannot find the produced mana, and on that branch the source
+        // stays tapped and no refund runs). PlayerControllerHuman.tryUndoLastAction took the
+        // true and told the seat the take-back worked, leaving a tapped source with nothing
+        // to show for it and no disclosure anywhere (br-20260820-cavern-of-souls-cast-stalled).
+        // The un-undoable entries are still cleared — a wedged undo ladder would be worse —
+        // but the caller is told the truth. Same family as CostTap's fabricated paid result.
+        clearUndoStack(sa);
+        for (Mana pay : sa.getPayingMana()) {
+            clearUndoStack(pay.getManaAbility().getSourceSA());
+        }
+        return false;
     }
     public final void clearUndoStack(SpellAbility sa) {
         if (sa == null) {
@@ -662,6 +885,11 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
     }
 
     public final void resolveStack() {
+        // moxgate 0030 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(game);
+        epoch_.enter();
+        try {
+        resolutionEpoch++;
         // freeze the stack while we're in the middle of resolving
         freezeStack(null);
         setResolving(true);
@@ -681,6 +909,10 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
         final Card source = sa.getHostCard();
         curResolving = sa;
 
+        // moxgate: hasFizzled strips every illegal target off the ability, so the fizzle event (built below, after
+        // resolution) would always carry an empty list. Take the targets the object had NOW (CR 608.2b), so the
+        // fizzle row can say which of them went illegal.
+        final List<forge.game.card.CardView> targetsBeforeFizzleCheck = GameEventSpellResolved.targetViews(sa);
         boolean thisHasFizzled = hasFizzled(sa, null);
 
         if (!thisHasFizzled) {
@@ -692,6 +924,12 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             sa.getActivatingPlayer().addController(sa.getControlledByPlayer().getLeft(), sa.getControlledByPlayer().getRight());
         }
 
+        // moxgate 0030: a RuntimeException while resolving ONE stack object (an AI or human decision, an effect) must not end the
+        // game. The object's resolution is abandoned at the throw, and the tail below runs as for any resolution (controller
+        // restored, resolved event, static abilities, the object leaves the stack), so the stack stays consistent and the next
+        // priority is given. Errors, an interrupted thread, a finished game and the host's deliberate release still unwind.
+        boolean skippedOnError = false;
+        try {
         if (thisHasFizzled) { // Fizzle
             if (sa.isBestow()) {
                 // 702.102e: if its target is illegal, the effect making it an Aura spell ends.
@@ -719,6 +957,18 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             sa.resolve();
             // do creatures ETB from here?
         }
+        } catch (final RuntimeException ex) {
+            if (!throwRecovery.contain(ex, "resolveStack", source)) {
+                throw ex;
+            }
+            skippedOnError = true;
+            try {
+                // the one player-visible line of a skipped object (a why row, variant error)
+                forge.game.trigger.WrappedAbility.didNothingRow(sa.getActivatingPlayer(), source, "error");
+            } catch (final RuntimeException rowFailed) {
+                // the row is a courtesy: never let it undo the containment
+            }
+        }
 
         // Change controller back if it was changed
         if (sa.getControlledByPlayer() != null) {
@@ -728,16 +978,23 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             sa.setManaCostBeingPaid(null);
         }
 
-        game.fireEvent(new GameEventSpellResolved(sa, thisHasFizzled));
+        game.fireEvent(thisHasFizzled
+                ? new GameEventSpellResolved(SpellAbilityView.get(sa), true, sa.getStackDescription(), targetsBeforeFizzleCheck)
+                : new GameEventSpellResolved(sa, false));
 
         game.getAction().checkStaticAbilities();
 
-        finishResolving(sa, thisHasFizzled);
+        // moxgate 0030: a skipped spell still on the stack zone goes to the graveyard like a fizzled one (nothing resolved it)
+        finishResolving(sa, thisHasFizzled || skippedOnError);
 
         game.copyLastState();
         if (isEmpty() && !hasSimultaneousStackEntries()) {
             // assuming that if the stack is empty, no reason to hold on to old LKI data (everything is a new object)
             game.clearChangeZoneLKIInfo();
+        }
+    
+        } finally {
+            epoch_.exit();
         }
     }
 
@@ -788,6 +1045,31 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
             params.put(AbilityKey.Fizzle, fizzle);
             game.getAction().moveToGraveyard(source, null, params);
         }
+    }
+
+    /**
+     * moxgate patch 0030 (br-20261028-r434xd): a HUMAN just made a real decision (a target pick with more than one
+     * legal option, an answer to an optional-trigger confirm, remembered or not). CR 104.4b / 732.4 call only a loop of
+     * MANDATORY actions that no player can stop a draw; a loop that asks a player to choose every pass is not one, so
+     * the choice is progress and the soft repeat count starts over. The lifetime cap is untouched: it stays the
+     * backstop for a loop that really never ends.
+     */
+    public final void noteHumanChoice() {
+        triggerRepeats.clear();
+        clearProgressBaseline();
+    }
+
+    /**
+     * moxgate patch 0030: how many more repeats of the busiest mandatory trigger the soft cap tolerates before the
+     * game is drawn (MAX_TRIGGER_REPEATS minus the highest live count). A host that offers to repeat a loop N times
+     * must not offer more than this, or the guard ends the game in the middle of the player's own request.
+     */
+    public final int softRepeatHeadroom() {
+        int worst = 0;
+        for (final int n : triggerRepeats.values()) {
+            worst = Math.max(worst, n);
+        }
+        return Math.max(0, MAX_TRIGGER_REPEATS - worst);
     }
 
     public final boolean hasLegalTargeting(final SpellAbility sa) {
@@ -859,17 +1141,33 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
     }
 
     public final void remove(final SpellAbilityStackInstance si) {
+        // moxgate 0030 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(game);
+        epoch_.enter();
+        try {
         stack.remove(si);
         frozenStack.remove(si);
         game.updateStackForView();
         game.fireEvent(new GameEventSpellRemovedFromStack(SpellAbilityView.get(si.getSpellAbility())));
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final void remove(final Card c) {
+        // moxgate 0030 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(game);
+        epoch_.enter();
+        try {
         for (SpellAbilityStackInstance si : stack) {
             if (c.equals(si.getSourceCard()) && si.isSpell()) {
                 remove(si);
             }
+        }
+    
+        } finally {
+            epoch_.exit();
         }
     }
 
@@ -911,6 +1209,15 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
 
     public final boolean hasSimultaneousStackEntries() {
         return !simultaneousStackEntryList.isEmpty();
+    }
+
+    /**
+     * moxgate patch 0030: the triggers collected this priority pass but not yet put on the stack, read-only and
+     * live. {@link #hasSourceOnStack} only matches abilities HOSTED by a card, which misses e.g. an Aura's
+     * return trigger hosted elsewhere.
+     */
+    public final List<SpellAbility> getSimultaneousStackEntries() {
+        return Collections.unmodifiableList(simultaneousStackEntryList);
     }
 
     public final void clearSimultaneousStack() {
@@ -1019,6 +1326,30 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
         return false;
     }
 
+    /**
+     * moxgate 0030: the record of one cast for {@link #thisTurnCast}. Past the per-card budget it is the card's newest
+     * record. A record that is a COPY (not the card's own live cast ability) is stripped of the board snapshots and the mana
+     * that paid it: the cast filters read the ability and its host, and a snapshot copies the whole battlefield. The live
+     * cast ability of a card that is still in play is never touched (it is the card's own, read by "cast with X mana" and
+     * last-state counts), so the first casts of a card keep it as their record exactly as before.
+     */
+    private SpellAbility castRecord(final SpellAbility sp, final Card source, final Card lki) {
+        return castHistory.keep(TurnHistory.key(source.getId(), 0), () -> {
+            if (sp.equals(source.getCastSA())) {
+                return source.getCastSA();
+            }
+            final SpellAbility copy = sp.copy(lki, true);
+            for (SpellAbility part = copy; part != null; part = part.getSubAbility()) {
+                if (part.getHostCard() != lki) {
+                    break;   // a part the copy shares with the live ability: never clear the live game's state
+                }
+                part.clearLastState();
+                part.clearManaPaid();
+            }
+            return copy;
+        });
+    }
+
     public final List<SpellAbility> getSpellsCastThisTurn() {
         return thisTurnCast;
     }
@@ -1032,7 +1363,10 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
     public final void onNextTurn() {
         game.getStackZone().resetCardsAddedThisTurn();
         this.thisTurnActivated.clear();
+        this.historyCopies.clear();
+        this.castHistory.clear();
         illegalAdditions.clear();
+        activationCaps.clear();
         for (final Player active : game.getPhaseHandler().getActivePlayers()) {
             active.resetSpellCastSinceBegOfYourLastTurn();
         }
@@ -1052,7 +1386,34 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
     public void addAbilityActivatedThisTurn(SpellAbility sa) {
         Card source = sa.getHostCard();
         source.addAbilityActivated(sa);
-        thisTurnActivated.add(sa.copy(CardCopyService.getLKICopy(source), true));
+        thisTurnActivated.add(historyCopy(sa, source));
+    }
+
+    /**
+     * moxgate 0030: the record of one activation. A copy keeps what "abilities activated this turn" filters read (the
+     * ability and an LKI copy of its host), never per-payment data: the mana that paid it chains to its sources' LKI copies
+     * and a board snapshot copies the whole battlefield. After {@link #HISTORY_COPIES_PER_ABILITY} copies of the same
+     * ability this turn the newest copy is reused, so a long loop keeps a bounded number of copies however many passes it
+     * makes.
+     */
+    private SpellAbility historyCopy(final SpellAbility sa, final Card source) {
+        final long key = ((long) source.getId() << 32) | (sa.getId() & 0xffffffffL);
+        final HistoryCopies entry = historyCopies.computeIfAbsent(key, k -> new HistoryCopies());
+        if (entry.made >= HISTORY_COPIES_PER_ABILITY) {
+            return entry.newest;
+        }
+        final Card lki = CardCopyService.getLKICopy(source);
+        final SpellAbility copy = sa.copy(lki, true);
+        for (SpellAbility part = copy; part != null; part = part.getSubAbility()) {
+            if (part.getHostCard() != lki) {
+                break;   // a part the copy shares with the live ability: never clear the live game's state
+            }
+            part.clearLastState();
+            part.clearManaPaid();
+        }
+        entry.made++;
+        entry.newest = copy;
+        return copy;
     }
     public List<SpellAbility> getAbilityActivatedThisTurn() {
         return thisTurnActivated;
@@ -1089,10 +1450,18 @@ public class MagicStack /* extends MyObservable */ implements Iterable<SpellAbil
     }
 
     public void clear() {
+        // moxgate 0030 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(game);
+        epoch_.enter();
+        try {
         if (stack.isEmpty()) { return; }
         stack.clear();
         game.updateStackForView();
         game.fireEvent(new GameEventSpellRemovedFromStack(null));
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     @Override
