@@ -14,6 +14,12 @@ import forge.game.zone.ZoneType;
 
 import forge.ai.AiCardMemory.MemorySet;
 
+import forge.game.mana.ManaCostBeingPaid;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
 /**
  * Mana abilities that sacrifice a permanent as part of their cost: Phyrexian Tower, Ashnod's Altar, Culling Dais,
  * Blasting Station, and the like.
@@ -43,6 +49,105 @@ public final class ManaSacrifice {
     private static final int ABILITY_VALUE = 40;
 
     private ManaSacrifice() {
+    }
+
+    /** moxgate 0150: one activation of a sacrifice source: what it could take (before the other activations' reservations) and what the solver chose. */
+    public static final class Choice {
+        public final Card host;
+        public final SpellAbility ability;
+        public final CostSacrifice part;
+        public final int amount;
+        public final CardCollectionView legal;
+        public final CardCollectionView chosen;
+
+        public Choice(final Card host, final SpellAbility ability, final CostSacrifice part, final int amount,
+                final CardCollectionView legal, final CardCollectionView chosen) {
+            this.host = host;
+            this.ability = ability;
+            this.part = part;
+            this.amount = amount;
+            this.legal = legal;
+            this.chosen = chosen;
+        }
+    }
+
+    private static final ThreadLocal<List<Choice>> RECORDING = new ThreadLocal<>();
+    private static final ThreadLocal<Map<Card, List<Card>>> PINS = new ThreadLocal<>();
+
+    /** Runs {@code body} and returns the activations its last payment attempt chose for. */
+    public static List<Choice> record(final Runnable body) {
+        final List<Choice> mine = new ArrayList<>();
+        RECORDING.set(mine);
+        try {
+            body.run();
+        } finally {
+            RECORDING.remove();
+        }
+        return mine;
+    }
+
+    /** True inside {@link #record}: a human seat's Auto test pass then reserves its victims through the chooser, as an AI seat's does. */
+    public static boolean recording() {
+        return RECORDING.get() != null;
+    }
+
+    /** The activations a test payment chose victims for, and the cards it taps. */
+    public static final class Capture {
+        public final List<Choice> choices;
+        public final CardCollection plan;
+
+        public Capture(final List<Choice> choices, final CardCollection plan) {
+            this.choices = choices;
+            this.plan = plan;
+        }
+    }
+
+    /** Test-pays {@code cost} (under the AI controller) and records the sacrifices; {@code plan} is null when unpayable. */
+    public static Capture capture(final ManaCostBeingPaid cost, final SpellAbility sa, final Player p, final boolean effect) {
+        final CardCollection[] plan = new CardCollection[1];
+        final List<Choice> choices = record(() -> plan[0] = ComputerUtilMana.getManaSourcesToPayCost(cost, sa, p, effect));
+        return new Capture(choices, plan[0]);
+    }
+
+    /** Where a payment attempt clears its reservations, so does the record. */
+    static void restartRecording() {
+        final List<Choice> r = RECORDING.get();
+        if (r != null) {
+            r.clear();
+        }
+    }
+
+    static void recordChoice(final SpellAbility ma, final int amount, final CardCollectionView legal, final CardCollectionView chosen) {
+        final List<Choice> r = RECORDING.get();
+        final CostSacrifice part = sacrificePart(ma);
+        if (r != null && part != null && legal != null) {
+            r.add(new Choice(ma.getHostCard(), ma, part, amount, legal, new CardCollection(chosen)));
+        }
+    }
+
+    /** Runs {@code body} with the player's picks: per source card, what it sacrifices, in order. */
+    public static void withPins(final Map<Card, List<Card>> pins, final Runnable body) {
+        PINS.set(pins);
+        try {
+            body.run();
+        } finally {
+            PINS.remove();
+        }
+    }
+
+    /** This source's pinned cards still on offer (at most {@code amount}), or null when it has no pins; fewer than {@code amount} = exhausted. */
+    static CardCollection pinnedPicks(final SpellAbility ma, final CardCollection typeList, final int amount) {
+        final Map<Card, List<Card>> pins = PINS.get();
+        if (pins == null || ma == null || !ma.isManaAbility() || !pins.containsKey(ma.getHostCard())) {
+            return null;
+        }
+        final CardCollection out = new CardCollection();
+        for (final Card c : pins.get(ma.getHostCard())) {
+            if (out.size() < amount && typeList.contains(c)) {
+                out.add(c);
+            }
+        }
+        return out;
     }
 
     /** The part of the cost that sacrifices something other than the source, or null if there is none. */
@@ -154,7 +259,7 @@ public final class ManaSacrifice {
         }
         final CardCollection fodder = CardLists.getValidCards(p.getCardsIn(ZoneType.Battlefield), part.getType().split(";"), p, ma.getHostCard(), ma);
         fodder.removeIf(c -> !c.canBeSacrificedBy(ma, false) || AiCardMemory.isRememberedCard(p, c, MemorySet.PAYS_SAC_COST));
-        if (!p.isAI()) {
+        if (!p.isAI() && !recording()) {
             // a human's own sacrifice for mana (Blood Pet) is not set aside, so such a card can't count as fodder too
             fodder.removeIf(c -> c.getManaAbilities().anyMatch(m -> ComputerUtilCost.isSacrificeSelfCost(m.getPayCosts())));
             for (int i = 0; i < amount && !fodder.isEmpty(); i++) {
