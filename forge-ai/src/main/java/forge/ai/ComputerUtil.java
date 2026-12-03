@@ -178,6 +178,7 @@ public class ComputerUtil {
     private static Card abandonCast(final Game game, final SpellAbility sa, final Zone fromZone,
                                     final boolean movedToStack, final CostPayment pay) {
         pay.refundPayment();
+        CharmEffect.unfaceDilemma(sa); // moxgate 0052: the cast's mode choice is undone with it (CR 733.1)
         final Card onStack = sa.getHostCard();
         if (movedToStack && fromZone != null && onStack != null && onStack.isInZone(ZoneType.Stack)) {
             return game.getStack().returnStrandedSpell(onStack, fromZone);
@@ -599,10 +600,6 @@ public class ComputerUtil {
             typeList.addAll(uniqueNameCards);
         }
 
-        if (exclude != null) {
-            typeList.removeAll(exclude);
-        }
-
         typeList = CardLists.filter(typeList, CardPredicates.canBeSacrificedBy(ability, effect));
 
         // don't sacrifice the card we're pumping
@@ -612,6 +609,18 @@ public class ComputerUtil {
         // TODO: is there a surefire way to determine which card added Casualty?
         if (source.hasKeyword(Keyword.CASUALTY)) {
             typeList = CardLists.filter(typeList, CardPredicates.hasSVar("AIDontSacToCasualty").negate());
+        }
+
+        // moxgate 0150: what the cost could take, before the other activations' reservations leave the list (every filter above is per card)
+        final CardCollection legal = ability.isManaAbility() ? new CardCollection(typeList) : null;
+        if (exclude != null) {
+            typeList.removeAll(exclude);
+        }
+
+        // moxgate 0150: the player's pins for this mana source win, and are exhaustive (an extra activation never eats an unasked card)
+        final CardCollection pinned = ManaSacrifice.pinnedPicks(ability, typeList, amount);
+        if (pinned != null) {
+            return pinned.size() < amount ? null : pinned;
         }
 
         if (typeList.size() < amount) {
@@ -637,6 +646,7 @@ public class ComputerUtil {
             typeList.remove(prefCard);
             count++;
         }
+        ManaSacrifice.recordChoice(ability, amount, legal, sacList);
         return sacList;
     }
 
@@ -1080,8 +1090,19 @@ public class ComputerUtil {
                 }
 
                 sa.setActivatingPlayer(controller);
-                if (!(sa.canPlay() && ComputerUtilCost.canPayCost(sa, controller, false))) {
-                    continue;
+                // moxgate: this afford check can recurse into itself for the SAME sa. Paying this
+                // regenerate ability's mana cost can route through a sac-cost mana source (Ashnod's
+                // Altar style); choosing what to sacrifice asks whether each candidate creature is
+                // "threatened", which predicts combat death, which re-evaluates whether THIS blocker
+                // can regenerate -- re-entering this exact loop iteration for the same sa with no
+                // progress guarantee (StackOverflowError). protectRecursion (already used two lines
+                // below for the sac/life sub-checks) skips the re-entrant call and answers the
+                // conservative "can't pay it" -- consistent with every other "solver couldn't decide"
+                // case in this method, and correct only for this recursive, speculative evaluation
+                // pass; the real, non-recursive check for the same sa is unaffected.
+                if (!ComputerUtil.protectRecursion(sa,
+                        () -> sa.canPlay() && ComputerUtilCost.canPayCost(sa, controller, false), false)) {
+                    continue; // Can't play ability
                 }
 
                 if (controller == ai) {
@@ -1432,13 +1453,75 @@ public class ComputerUtil {
         return false;
     }
 
+    /** moxgate patch 0052 (loops lane): how many times the run-away cap below (and its optional-trigger
+     *  twin) told the AI to stop, ever. Measurement only (the host's loop corpus and metrics read it). */
+    public static final java.util.concurrent.atomic.AtomicLong RUNAWAY_STOPS = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * moxgate patch 0052 (loops lane): the deterministic run-away cap. True when the activator has used up
+     * this turn's allowance for this (host card NAME, ability description) -- counted from what the stack
+     * actually saw ({@link forge.game.zone.ActivationCapTracker}, fed by MagicStack.add), so a loop that acts
+     * from a brand-new permanent each cycle (Kiki-Jiki copying Conspicuous Snoop) counts as one ability, and
+     * applied to EVERY ability (SpellAbilityAi.canPlayWithSubs asks before the AILogic branch, which the stock
+     * random check below never reaches). Extends while a live opponent keeps reaching a new closest-to-losing
+     * record, up to a hard ceiling (see the tracker). Excludes just this ability: the AI picks something else
+     * or passes.
+     */
+    public static boolean activationCapReached(final Player ai, final SpellAbility sa) {
+        if (ai == null || sa == null) {
+            return false;
+        }
+        final SpellAbility root = sa.getRootAbility() == null ? sa : sa.getRootAbility();
+        if (root.isTrigger() || root.isManaAbility() || !(root.isSpell() || root.isActivatedAbility())) {
+            return false;
+        }
+        final Card host = root.getHostCard();
+        if (host == null) {
+            return false;
+        }
+        final forge.game.zone.ActivationCapTracker caps = ai.getGame().getStack().getActivationCaps();
+        final String key = forge.game.zone.ActivationCapTracker.key(ai, host, root.getDescription());
+        if (!caps.exceeded(key, ai)) {
+            return false;
+        }
+        RUNAWAY_STOPS.incrementAndGet();
+        System.err.println("AI run-away cap: " + ai.getName() + " has activated " + host.getName() + " '"
+                + root.getDescription() + "' " + (caps.noOpStopped(key)
+                        ? forge.game.zone.ActivationCapTracker.NOOP_LIMIT + " times in a row without changing the game"
+                        : "too often this turn (progress-aware cap " + forge.game.zone.ActivationCapTracker.WINDOW
+                                + ", ceiling " + forge.game.zone.ActivationCapTracker.HARD_CEILING + ")")
+                + " - not choosing it again");
+        return true;
+    }
+
+    /** moxgate patch 0052 (loops lane): {@link #activationCapReached} for an OPTIONAL triggered ability the AI is
+     *  asked to confirm (Icetill Explorer's copy trigger): same key, counted from the triggers it accepted. */
+    public static boolean optionalTriggerCapReached(final Player ai, final SpellAbility sa) {
+        if (ai == null || sa == null || sa.getHostCard() == null) {
+            return false;
+        }
+        final forge.game.zone.ActivationCapTracker caps = ai.getGame().getStack().getActivationCaps();
+        if (!caps.exceeded(forge.game.zone.ActivationCapTracker.key(ai, sa.getHostCard(), sa.getDescription()), ai)) {
+            return false;
+        }
+        RUNAWAY_STOPS.incrementAndGet();
+        System.err.println("AI run-away cap: " + ai.getName() + " has accepted " + sa.getHostCard().getName() + " '"
+                + sa.getDescription() + "' too often this turn - declining");
+        return true;
+    }
+
     // returns true if the AI should stop using the ability
     public static boolean preventRunAwayActivations(final SpellAbility sa) {
         if (!sa.isActivatedAbility()) {
             return false;
         }
 
-        if (RunawayLoop.exceeded(sa)) {
+        // moxgate patch 0052: the deterministic, name-keyed cap first (the random check below counts per
+        // SpellAbility object, which a token copy resets every cycle). It supersedes upstream's RunawayLoop.exceeded
+        // here (same turn|player|name|description key, hard 40): ours extends past 40 while an opponent keeps
+        // reaching new closest-to-losing records, so upstream's flat 40 on top would defeat that extension.
+        if (activationCapReached(sa.getActivatingPlayer() != null ? sa.getActivatingPlayer()
+                : sa.getHostCard().getController(), sa)) {
             return true;
         }
 
@@ -3285,13 +3368,15 @@ public class ComputerUtil {
      * The combat the opponent could attack with at the next opportunity and how the AI would block it, or null when
      * the opponent has nothing that can attack.
      */
-    private static Combat predictNextCombat(Player ai, Player opp, final CardCollection excludedBlockers) {
+    private static Combat predictNextCombat(Player ai, Player opp, final CardCollection excludedBlockers, final boolean giant) {
         Combat combat = new Combat(opp);
         boolean containsAttacker = false;
         boolean thisCombat = ai.getGame().getPhaseHandler().isPlayerTurn(opp) && ai.getGame().getPhaseHandler().getPhase().isBefore(PhaseType.COMBAT_BEGIN);
 
         // TODO !thisCombat should include cards that will phase in
-        for (Card att : opp.getCreaturesInPlay()) {
+        // moxgate 2HG stage 4: a giant team attacks as ONE group, so with giant every head of the opposing team contributes attackers
+        for (Player head : (giant ? ComputerUtilCombat.blockingTeam(opp) : List.of(opp))) {
+        for (Card att : head.getCreaturesInPlay()) {
             // TODO should be limited based on how much getAttackCost the opp can pay
             if ((thisCombat && CombatUtil.canAttack(att, ai)) || (!thisCombat && ComputerUtilCombat.canAttackNextTurn(att, ai))) {
                 // TODO need to copy the card
@@ -3300,6 +3385,7 @@ public class ComputerUtil {
                 containsAttacker = true;
             }
         }
+        }
         if (!containsAttacker) {
             return null;
         }
@@ -3307,7 +3393,18 @@ public class ComputerUtil {
         AiBlockController block = new AiBlockController(ai, false);
         // TODO for performance skip ahead to safer blocking approach (though probably only when not in checkDiff mode as that could lead to inflated prediction)
         block.assignBlockersForCombat(combat, excludedBlockers);
+        if (giant) {
+            addPartnerChumpBlocks(ai, combat);
+        }
         return combat;
+    }
+
+    /**
+     * moxgate 2HG stage 4: whether the AI (a giant head) should predict this opponent as its WHOLE team: asked about the
+     * whole opposing team (every teammate of opp is in opps) rather than about ONE head.
+     */
+    private static boolean predictsAsTeam(final Player ai, final Player opp, final List<Player> opps) {
+        return ComputerUtilCombat.isGiantHead(ai) && opp.getTeam() >= 0 && opps.containsAll(opp.getTeamMates(false));
     }
 
     /**
@@ -3320,8 +3417,14 @@ public class ComputerUtil {
             return 0;
         }
         int level = 0;
+        // moxgate 2HG stage 4: an opposing giant team is predicted once, as one group (same as predictNextCombatsRemainingLife)
+        final Set<Integer> teamsDone = new HashSet<>();
         for (Player opp : opps) {
-            final Combat combat = predictNextCombat(ai, opp, null);
+            final boolean giant = predictsAsTeam(ai, opp, opps);
+            if (giant && !teamsDone.add(opp.getTeam())) {
+                continue;
+            }
+            final Combat combat = predictNextCombat(ai, opp, null, giant);
             if (combat == null) {
                 continue;
             }
@@ -3350,8 +3453,18 @@ public class ComputerUtil {
 
         // TODO should also consider them as teams (with increased likelihood to be attacked by multiple if ai is biggest threat)
         // TODO worth it to sort by creature amount for chance to terminate earlier?
+        // moxgate 2HG stage 4: a giant team attacks as ONE group at the ONE life total, so both heads of an opposing giant are
+        // predicted together (once per team), and the AI's partner stands between the team and that attack
+        final boolean giantAi = ComputerUtilCombat.isGiantHead(ai);
+        final Set<Integer> teamsDone = new HashSet<>();
         for (Player opp: opps) {
-            final Combat combat = predictNextCombat(ai, opp, excludedBlockers);
+            // asked about the whole opposing team (the default, every opposing head is in opps) it is predicted as one group;
+            // asked about ONE head (the board-position rating of a single opponent) it is that head alone, as before
+            final boolean giant = giantAi && predictsAsTeam(ai, opp, opps);
+            if (giant && !teamsDone.add(opp.getTeam())) {
+                continue;
+            }
+            final Combat combat = predictNextCombat(ai, opp, excludedBlockers, giant);
             if (combat == null) {
                 continue;
             }
@@ -3369,6 +3482,45 @@ public class ComputerUtil {
             }
         }
         return remainingLife;
+    }
+
+    /**
+     * moxgate 2HG stage 4 (AI speed): a giant AI's partner stands in the next-turn block. The block solver is quadratic in
+     * attackers times blockers and the opposing team's attack is already twice as big, so the partner's creatures are NOT put
+     * in the solver's pool (that doubled it again, measured 2x slower AI turns); once the solver has blocked with this head's
+     * creatures, while the shared life total is still in danger the partner's creatures chump the biggest attackers still
+     * open (the block it would make in that spot). A partner with nothing to spare changes nothing.
+     */
+    private static void addPartnerChumpBlocks(final Player ai, final Combat combat) {
+        final List<Card> spare = new ArrayList<>();
+        for (final Player mate : ai.getTeamMates(false)) {
+            spare.addAll(mate.getCreaturesInPlay());
+        }
+        if (spare.isEmpty() || !ComputerUtilCombat.lifeInDanger(ai, combat)) {
+            return;
+        }
+        final Map<Card, Integer> hit = new HashMap<>();
+        final List<Card> open = new ArrayList<>();
+        for (final Card a : combat.getAttackers()) {
+            if (combat.getBlockers(a).isEmpty()) {
+                open.add(a);
+                hit.put(a, ComputerUtilCombat.damageIfUnblocked(a, ai, combat, false));
+            }
+        }
+        open.sort((x, y) -> hit.get(y) - hit.get(x));
+        spare.sort(Comparator.comparingInt(Card::getNetPower));
+        for (final Card attacker : open) {
+            for (final Card blocker : spare) {
+                if (CombatUtil.canBlock(attacker, blocker, combat)) {
+                    combat.addBlocker(attacker, blocker);
+                    spare.remove(blocker);
+                    break;
+                }
+            }
+            if (spare.isEmpty() || !ComputerUtilCombat.lifeInDanger(ai, combat)) {
+                return;
+            }
+        }
     }
 
     public static boolean isETBprevented(Card c) {
