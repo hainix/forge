@@ -62,7 +62,9 @@ public class ManaEffect extends SpellAbilityEffect {
 
             final Player chooser;
             if (sa.hasParam("Chooser")) {
-                chooser = AbilityUtils.getDefinedPlayers(host, sa.getParam("Chooser"), sa).get(0);
+                // moxgate: an empty Chooser$ falls back to the mana's own player (br-20261103-lllyem).
+                final Player definedChooser = AbilityUtils.getDefinedPlayers(host, sa.getParam("Chooser"), sa).getFirst();
+                chooser = definedChooser != null ? definedChooser : p;
             } else {
                 chooser = p;
             }
@@ -72,6 +74,13 @@ public class ManaEffect extends SpellAbilityEffect {
                 int each = sa.hasParam("Each") ? AbilityUtils.calculateAmount(host, sa.getParam("Each"), sa) : 1;
                 if (amount <= 0 || each <= 0) {
                     continue;
+                }
+                // moxgate 0083 (engine limits 0141): the units this loop decides one at a time are bounded by the per-activation limit
+                final int rawUnits = (int) Math.min(Integer.MAX_VALUE, (long) amount * each);
+                amount = forge.game.EngineLimits.mana(amount);
+                each = forge.game.EngineLimits.manaEach(amount, each);
+                if (rawUnits > forge.game.EngineLimits.MANA_PER_ACTIVATION) {
+                    forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.MANA, game); // a real resolution: the row
                 }
 
                 String combo = abMana.getComboColors(sa);
@@ -106,16 +115,51 @@ public class ManaEffect extends SpellAbilityEffect {
                 } else {
                     for (int nMana = 0; nMana < amount; nMana++) {
                         String choice = "";
+                        if (colorsNeeded != null && colorsNeeded.length <= nMana) {
+                            // moxgate 0083: a SURPLUS unit (past the express list: the payment owes nothing more of
+                            // this source) is the controller's choice among everything the source can make
+                            // (CR 605.3b, 106.1a) -- it floats. It used to inherit the last narrowed menu, so a
+                            // filter land paying {W} made {W}{W} and the spare {W} was picked for the player.
+                            colorOptions = fullOptions;
+                            final int left = amount - nMana;
+                            if (left > 1 && !differentChoice && !sa.hasParam("Each")) {
+                                // several surplus units: the same allocate plate a free "any combination" source gets
+                                final Map<Byte, Integer> spare = chooser.getDecidingController().specifyManaCombo(sa, fullOptions, left, false);
+                                for (Map.Entry<Byte, Integer> e : spare.entrySet()) {
+                                    for (int k = e.getValue(); k > 0; --k) {
+                                        if (choiceString.length() > 0) {
+                                            choiceString.append(" ");
+                                        }
+                                        choiceString.append(MagicColor.toShortString(e.getKey()));
+                                        choiceSymbols.append(MagicColor.toSymbol(e.getKey()));
+                                    }
+                                }
+                                break;
+                            }
+                        }
                         if (colorsNeeded != null && colorsNeeded.length > nMana) { // select from express choices if possible
                             colorOptions = ColorSet
-                                    .fromMask(fullOptions.getColor() & ManaAtom.fromName(colorsNeeded[nMana]));
+                                    .fromMask(fullOptions.getColor() & expressMask(colorsNeeded[nMana], fullOptions));
+                            if (amount == 1 && colorsNeeded.length > 1) {
+                                // moxgate 0083: a single mana with several express colours (the pay
+                                // window expresses every colour the cost still owes that this source
+                                // can make) is a CHOICE among them, not "the first in B/U/W/R/G order".
+                                int union = 0;
+                                for (final String needed : colorsNeeded) {
+                                    union |= expressMask(needed, fullOptions);
+                                }
+                                colorOptions = ColorSet.fromMask(fullOptions.getColor() & union);
+                            }
                         }
                         if (colorOptions.isColorless() && colorsProduced.length > 0) {
                             // If we just need generic mana, no reason to ask the controller for a choice,
                             // just use the first possible color.
                             choice = colorsProduced[differentChoice ? nMana : 0];
                         } else {
-                            byte chosenColor = chooser.getController().chooseColor(Localizer.getInstance().getMessage("lblSelectManaProduce"), sa,
+                            // moxgate 0083: a surplus unit is the DECIDING controller's choice even while the host's auto-pay
+                            // runs the AI solver under a temporary controller (CR 605.3b, 106.1a)
+                            final boolean surplusUnit = colorsNeeded != null && colorsNeeded.length <= nMana;
+                            byte chosenColor = (surplusUnit ? chooser.getDecidingController() : chooser.getController()).chooseColor(Localizer.getInstance().getMessage("lblSelectManaProduce"), sa,
                                     differentChoice && (colorsNeeded == null || colorsNeeded.length <= nMana) ? fullOptions : colorOptions);
                             if (chosenColor == 0)
                                 throw new RuntimeException("ManaEffect::resolve() /*combo mana*/ - " + p + " color mana choice is empty for " + host.getName());
@@ -171,6 +215,9 @@ public class ManaEffect extends SpellAbilityEffect {
             }
 
             String mana = GameActionUtil.generatedMana(sa);
+            if (sa.amountOfManaExceedsLimit()) {
+                forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.MANA, game); // moxgate 0083 (engine limits 0141): a real resolution
+            }
 
             // this can happen when mana is based on criteria that didn't match
             if (mana.isEmpty()) {
@@ -190,11 +237,34 @@ public class ManaEffect extends SpellAbilityEffect {
         // Only clear express choice after mana has been produced
         abMana.clearExpressChoice();
 
+        // moxgate 0151: the mana is made, so the activation can no longer be taken back (a later sub-ability prompt, e.g. Adarkar Wastes'
+        // damage replacement, must not untap the source and keep the mana)
+        forge.game.spellability.TakeBack.commit(sa);
+
         abMana.tapsForMana(sa.getRootAbility(), producedMana.toString());
 
         if (sa.isKeyword(Keyword.FIREBENDING)) {
             activator.triggerElementalBend(TriggerType.Firebend);
         }
+    }
+
+    /**
+     * moxgate 0083: one express token is the set of colours that unit may be: a single letter ({@code W}), several
+     * letters ({@code WB}: the payment is indifferent between them, so the controller picks) or {@code *} (the unit
+     * is not owed to the payment, offer everything the source can make). Words ({@code white}) read as before.
+     */
+    static int expressMask(final String token, final ColorSet fullOptions) {
+        if ("*".equals(token)) {
+            return fullOptions.getColor();
+        }
+        if (token.length() > 2 && token.matches("[WUBRGCwubrgc]+")) {
+            int mask = 0;
+            for (final char c : token.toCharArray()) {
+                mask |= ManaAtom.fromName(c);
+            }
+            return mask;
+        }
+        return ManaAtom.fromName(token);
     }
 
     public static void handleSpecialMana(Player chooser, AbilityManaPart abMana, SpellAbility sa, boolean resolve) {
@@ -255,9 +325,11 @@ public class ManaEffect extends SpellAbilityEffect {
             } else if (type.startsWith("DoubleManaInPool")) {
                 StringBuilder sb = new StringBuilder();
                 for (byte color : ManaAtom.MANATYPES) {
-                    sb.append(StringUtils.repeat(MagicColor.toShortString(color) + " ", chooser.getManaPool().getAmountOfColor(color)));
+                    // moxgate 0083 (0141): a colour's share is spelled out to at most MANA_PER_ACTIVATION units (the total is cut below)
+                    sb.append(StringUtils.repeat(MagicColor.toShortString(color) + " ", forge.game.EngineLimits.mana(chooser.getManaPool().getAmountOfColor(color))));
                 }
-                abMana.setExpressChoice(sb.toString().trim());
+                // moxgate 0083 (engine limits 0141): the pool a doubling reads is as large as earlier activations made it
+                abMana.setExpressChoice(forge.game.EngineLimits.mana(sb.toString().trim()));
             }
         } else if (type.equals("LastNotedType")) {
             // Jeweled Lotus
