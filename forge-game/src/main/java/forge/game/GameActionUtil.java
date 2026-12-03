@@ -28,6 +28,7 @@ import forge.game.ability.AbilityFactory;
 import forge.game.ability.AbilityUtils;
 import forge.game.ability.ApiType;
 import forge.game.ability.SpellAbilityEffect;
+import forge.game.ability.effects.CharmEffect;
 import forge.game.ability.effects.DetachedCardEffect;
 import forge.game.card.*;
 import forge.game.card.CardPlayOption.PayManaCost;
@@ -54,9 +55,11 @@ import forge.util.Lang;
 import forge.util.TextUtil;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * <p>
@@ -86,6 +89,39 @@ public final class GameActionUtil {
      *         the provided {@link SpellAbility}.
      */
     public static List<SpellAbility> getAlternativeCosts(final SpellAbility sa, final Player activator, boolean altCostOnly) {
+        // moxgate 0096 (perf, alt-cost static recompute; classes in 0114): verify mode (-Dmoxgate.perf.verify=true, tests only). A call that
+        // skipped a static pass is re-run the stock way (FORCE_STOCK) and the two alternative lists must match, else it throws.
+        if (!MoxStaticPassStats.verify || !MoxStaticPassStats.skipEnabled || MoxStaticPassStats.FORCE_STOCK.get()) {
+            return getAlternativeCostsImpl(sa, activator, altCostOnly);
+        }
+        final int skippedBefore = MoxStaticPassStats.SKIPPED_SPELLS.get();
+        final List<SpellAbility> fast = getAlternativeCostsImpl(sa, activator, altCostOnly);
+        if (MoxStaticPassStats.SKIPPED_SPELLS.get() == skippedBefore) {
+            return fast;
+        }
+        MoxStaticPassStats.FORCE_STOCK.set(Boolean.TRUE);
+        final List<SpellAbility> stock;
+        try {
+            stock = getAlternativeCostsImpl(sa, activator, altCostOnly);
+        } finally {
+            MoxStaticPassStats.FORCE_STOCK.set(Boolean.FALSE);
+        }
+        final List<String> a = Lists.newArrayList();
+        final List<String> b = Lists.newArrayList();
+        for (final SpellAbility x : fast) {
+            a.add(x.getHostCard().getName() + "|" + x.getDescription() + "|" + x.getPayCosts() + "|" + x.getAlternativeCost() + "|" + x.getRestrictions().getZone());
+        }
+        for (final SpellAbility x : stock) {
+            b.add(x.getHostCard().getName() + "|" + x.getDescription() + "|" + x.getPayCosts() + "|" + x.getAlternativeCost() + "|" + x.getRestrictions().getZone());
+        }
+        if (!a.equals(b)) {
+            MoxStaticPassStats.VERIFY_MISMATCHES.incrementAndGet();
+            throw new AssertionError("alt-cost static skip changed the alternatives for " + sa + ": skipped=" + a + " stock=" + b);
+        }
+        return fast;
+    }
+
+    private static List<SpellAbility> getAlternativeCostsImpl(final SpellAbility sa, final Player activator, boolean altCostOnly) {
         final List<SpellAbility> alternatives = Lists.newArrayList();
 
         Card source = sa.getHostCard();
@@ -105,12 +141,23 @@ public final class GameActionUtil {
             }
 
             // CR 601.3e
-            if (lkicheck) {
+            // moxgate 0096: only THIS freeze is released below. lkicheck is also set by the stackCopy path, which never froze,
+            // so unfreezing on lkicheck alone took an enclosing bracket's level; the try/finally keeps the freeze exception-safe.
+            final boolean lkFrozen = lkicheck;
+            // moxgate 0096 (perf, alt-cost static recompute; classes in 0114): true once a static pass actually ran in this call (only then does the board need the reset below).
+            boolean staticPassRan = false;
+            if (lkFrozen) {
                 // double freeze tracker, so it doesn't update view
                 game.getTracker().freeze();
+            }
+            try {
+            if (lkicheck) {
                 source.clearStaticChangedCardKeywords(false);
                 CardCollection preList = new CardCollection(source);
-                game.getAction().checkStaticAbilities(false, Sets.newHashSet(source), preList);
+                if (AltCostStaticFilter.mustRecheck(game, source, preList, false)) {
+                    staticPassRan = true;
+                    game.getAction().checkStaticAbilities(false, Sets.newHashSet(source), preList);
+                }
             }
 
             // Alt Cost only for Basic Spells
@@ -261,7 +308,12 @@ public final class GameActionUtil {
 
                     stackCopy.clearStaticChangedCardKeywords(false);
                     CardCollection preList = new CardCollection(stackCopy);
-                    game.getAction().checkStaticAbilities(false, Sets.newHashSet(stackCopy), preList);
+                    // moxgate 0096 (perf, alt-cost static recompute; classes in 0114): skip the pass (and the reset) when no static can touch the copy; a copy shared with the
+                    // alternate-host path above is never judged "harmless" because that path's abilities are hosted on it.
+                    if (AltCostStaticFilter.mustRecheck(game, stackCopy, preList, stackCopy != source)) {
+                        staticPassRan = true;
+                        game.getAction().checkStaticAbilities(false, Sets.newHashSet(stackCopy), preList);
+                    }
 
                     stackCopy.setMayPlay(oldMayPlay);
 
@@ -280,13 +332,22 @@ public final class GameActionUtil {
                 }
             }
 
-            // reset static abilities
-            if (lkicheck) {
-                game.getAction().checkStaticAbilities(false);
-                // clear delayed changes, this check should not have updated the view
-                game.getTracker().clearDelayed();
-                // need to unfreeze tracker
-                game.getTracker().unfreeze();
+            } finally {
+                // reset static abilities
+                try {
+                    if (lkicheck) {
+                        if (staticPassRan) {
+                            game.getAction().checkStaticAbilities(false);
+                        }
+                        // clear delayed changes, this check should not have updated the view
+                        game.getTracker().clearDelayed();
+                    }
+                } finally {
+                    // need to unfreeze tracker
+                    if (lkFrozen) {
+                        game.getTracker().unfreeze();
+                    }
+                }
             }
         } else {
             if (sa.isManaAbility() && sa.isActivatedAbility() && activator.hasKeyword("Piracy") && source.isLand() && source.isInPlay() && !activator.equals(source.getController()) && sa.getPayCosts().hasTapCost()) {
@@ -338,7 +399,8 @@ public final class GameActionUtil {
             return alternatives;
         }
 
-        for (CardPlayOption o : source.mayPlay(activator)) {
+        final List<CardPlayOption> mayPlayOptions = source.mayPlay(activator);
+        for (CardPlayOption o : mayPlayOptions) {
             // do not appear if it can be cast with SorcerySpeed
             if (o.getAbility().hasParam("MayPlayNotSorcerySpeed") && activator.canCastSorcery()) {
                 continue;
@@ -348,12 +410,19 @@ public final class GameActionUtil {
                     && sa.getPayCosts().getCostMana().getXMin() > 0)) && o.getPayManaCost() == PayManaCost.NO) {
                 continue;
             }
+            // moxgate 0096 (br-20261201-f2gh36): an option that REPLACES the mana cost (free, or Bolas Citadel pay-life) is itself an
+            // alternative cost (CR 118.9) and only one may apply (118.9a): no overload / evoke / dash copy rides on it.
+            if ((o.getPayManaCost() == PayManaCost.NO || o.getAltManaCost() != null) && sa.getAlternativeCost() != null) {
+                continue;
+            }
             // Timeline Culler overrides zone restriction
             if (sa.isKeyword(Keyword.WARP) && !sa.getHostCard().equals(o.getHost())) {
                 continue;
             }
             final Card host = o.getHost();
 
+            // moxgate 0135 (br-20261117-schzv8): one SpellAbility per grant a cost-only option can ride on
+            for (final CardPlayOption grantor : zoneGrantPartners(o, mayPlayOptions, source, activator)) {
             SpellAbility newSA;
             if (o.getPayManaCost() == PayManaCost.NO) {
                 newSA = sa.copyWithNoManaCost(activator);
@@ -384,7 +453,7 @@ public final class GameActionUtil {
                 sar.setInstantSpeed(true);
             }
             sar.setZone(null);
-            newSA.setMayPlay(o);
+            newSA.setMayPlay(grantor == null ? o : o.withZoneGrantor(grantor.getAbility()));
 
             final StringBuilder sb = new StringBuilder(sa.getDescription());
             if (!source.equals(host) && host.getRenderForUI()) {
@@ -401,9 +470,37 @@ public final class GameActionUtil {
             sb.append(o.toString(false));
             newSA.setDescription(sb.toString());
             alternatives.add(newSA);
+            }
         }
 
         return alternatives;
+    }
+
+    /**
+     * moxgate 0135 (br-20261117-schzv8): a cost-only option (MayPlayDontGrantZonePermissions: Dracogenesis, Fires of Invention,
+     * Conspiracy Unraveler, ...) is not a permission to cast from a graveyard, exile, library or another player's hand. A card
+     * cast from such a zone uses that zone's grant AND this option, and the grant's "once each turn" allowance (MayPlayLimit)
+     * is spent by the cast either way (CR 601.2). Returns the grants the option can ride on, so the cast can say which one
+     * it spends (one entry per grant: the player chooses), or a single null entry when no pairing applies (the option grants
+     * its own permission, the card is the activator's own hand card, or nothing grants the zone, which canPlay refuses).
+     */
+    private static List<CardPlayOption> zoneGrantPartners(final CardPlayOption o, final List<CardPlayOption> options,
+            final Card source, final Player activator) {
+        final List<CardPlayOption> none = java.util.Collections.singletonList(null);
+        if (o.grantsZonePermissions()) {
+            return none;
+        }
+        final Zone zone = source.getZone() != null ? source.getZone() : source.getLastKnownZone();
+        if (zone == null || (zone.is(ZoneType.Hand) && activator.equals(source.getOwner()))) {
+            return none;
+        }
+        final List<CardPlayOption> grants = Lists.newArrayList();
+        for (final CardPlayOption g : options) {
+            if (g != o && g.grantsZonePermissions()) {
+                grants.add(g);
+            }
+        }
+        return grants.isEmpty() ? none : grants;
     }
 
     public static List<OptionalCostValue> getOptionalCostValues(final SpellAbility sa) {
@@ -412,7 +509,10 @@ public final class GameActionUtil {
             return costs;
         }
 
-        sa.clearPipsToReduce();
+        // moxgate 0096: stock cleared sa's pips here, a WRITE to the ability being asked. A probe that lists the options of
+        // the very ability being cast (canPlay(true), the offer gate) wiped the pips of the option the player had chosen.
+        // The pips live on the copies addOptionalCosts builds (SpellAbility.pipsToReduce is copy-on-write), so
+        // nothing needs resetting.
 
         Card source = sa.getHostCard();
         final Game game = source.getGame();
@@ -432,6 +532,9 @@ public final class GameActionUtil {
         if (lkicheck) {
             // double freeze tracker, so it doesn't update view
             game.getTracker().freeze();
+        }
+        try { // moxgate 0096: exception-safe freeze bracket
+        if (lkicheck) {
             source.clearStaticChangedCardKeywords(false);
             CardCollection preList = new CardCollection(source);
             game.getAction().checkStaticAbilities(false, Sets.newHashSet(source), preList);
@@ -522,13 +625,20 @@ public final class GameActionUtil {
             }
         }
 
-        // reset static abilities
-        if (lkicheck) {
-            game.getAction().checkStaticAbilities(false);
-            // clear delayed changes, this check should not have updated the view
-            game.getTracker().clearDelayed();
-            // need to unfreeze tracker
-            game.getTracker().unfreeze();
+        } finally {
+            // reset static abilities
+            try {
+                if (lkicheck) {
+                    game.getAction().checkStaticAbilities(false);
+                    // clear delayed changes, this check should not have updated the view
+                    game.getTracker().clearDelayed();
+                }
+            } finally {
+                // need to unfreeze tracker
+                if (lkicheck) {
+                    game.getTracker().unfreeze();
+                }
+            }
         }
 
         return costs;
@@ -612,6 +722,21 @@ public final class GameActionUtil {
             }
         }
         return abilities;
+    }
+
+    /**
+     * moxgate 0096 (CR 702.180a): the powers a Harmonize cast can usefully name, largest first: the distinct positive
+     * powers of the creatures {@code activator} can tap. A power nobody has can never be paid (the cost taps a creature
+     * with exactly that power) and a power of 0 or less reduces nothing, so neither is offered.
+     */
+    public static List<Integer> harmonizeTapPowers(final Player activator) {
+        return activator.getCreaturesInPlay().stream().filter(Card::canTap).map(Card::getNetPower)
+                .filter(p -> p > 0).distinct().sorted(Comparator.reverseOrder()).collect(Collectors.toList());
+    }
+
+    /** The optional tap a Harmonize cast adds: one creature whose power is exactly {@code power}. */
+    public static Cost harmonizeTapCost(final int power) {
+        return new Cost("tapXType<1/Creature.powerEQ" + power + "/creature for Harmonize>", false);
     }
 
     public static SpellAbility addExtraKeywordCost(final SpellAbility sa) {
@@ -736,20 +861,27 @@ public final class GameActionUtil {
         }
 
         if (sa.isHarmonize()) {
-            CardCollectionView creatures = activator.getCreaturesInPlay();
-            if (!creatures.isEmpty()) {
-                int max = Aggregates.max(creatures, Card::getNetPower);
-                int n = pc.chooseNumber(sa, "Choose power of creature to tap", 0, max);
-                final String harmonizeCost = "tapXType<1/Creature.powerEQ" + n + "/creature for Harmonize>";
-                final Cost cost = new Cost(harmonizeCost, false);
-
-                if (pc.addKeywordCost(sa, cost, sa.getKeyword(), "Tap creature?")) {
-                    if (result == null) {
-                        result = sa.copy();
+            final List<Integer> powers = harmonizeTapPowers(activator);
+            if (!powers.isEmpty()) {
+                int n = pc.chooseNumber(sa, "Choose power of creature to tap", powers, activator);
+                final Cost cost = harmonizeTapCost(n);
+                // moxgate 0096: the reduction is read off the cast SA (Count$OptionalKeywordAmount), so the amount is
+                // announced BEFORE the player is asked: the "Tap creature?" affordability check prices the cast with it.
+                // It is on the caller's SA only for the ask; an accepted tap is carried by the cast copy, so a cast that
+                // is cancelled later leaves nothing behind that would price this SA as already reduced.
+                final int announcedBefore = sa.getOptionalKeywordAmount(sa.getKeyword());
+                sa.setOptionalKeywordAmount(sa.getKeyword(), n);
+                try {
+                    if (pc.addKeywordCost(sa, cost, sa.getKeyword(), "Tap creature?")) {
+                        if (result == null) {
+                            result = sa.copy();
+                        }
+                        result.getPayCosts().add(cost);
+                        reset = true;
+                        result.setOptionalKeywordAmount(sa.getKeyword(), n);
                     }
-                    result.getPayCosts().add(cost);
-                    reset = true;
-                    result.setOptionalKeywordAmount(sa.getKeyword(), n);
+                } finally {
+                    sa.setOptionalKeywordAmount(sa.getKeyword(), announcedBefore);
                 }
             }
         }
@@ -883,9 +1015,10 @@ public final class GameActionUtil {
             // Mark SAs with subAbilities as undoable. These are generally things like damage, and other stuff
             // that's hard to track and remove
             sa.setUndoable(false);
-        } else if (sa.hasParam("Amount") && !StringUtils.isNumeric(sa.getParam("Amount"))) {
-            sa.setUndoable(false);
         }
+        // moxgate 0096 (br-20261109-y4eruh): a variable Amount (Helga, Gaea's Cradle, Priest of Titania) no longer
+        // un-marks the ability. Undo removes exactly the units getLastManaProduced() recorded, so the count it was
+        // computed from does not matter; stock left these taps un-undoable for no stated reason.
 
         final StringBuilder sb = new StringBuilder();
         if (amount <= 0) {
@@ -894,14 +1027,20 @@ public final class GameActionUtil {
             // amount is already taken care of in resolve method for combination mana, just append baseMana
             sb.append(baseMana);
         } else if (StringUtils.isNumeric(baseMana)) {
-            sb.append(amount * Integer.parseInt(baseMana));
+            // moxgate 0096 (engine limits 0141): a saturating product (amount * baseMana wraps negative past 2^31)
+            sb.append(EngineLimits.saturatingTimes(amount, EngineLimits.parseSaturating(baseMana)));
         } else {
+            // moxgate 0096 (engine limits 0141): spell out no more repeats than the limit can hold; the string is cut to it below
+            final int perBase = Math.max(1, EngineLimits.manaUnits(baseMana));
+            final int times = (int) Math.min(amount, (EngineLimits.MANA_PER_ACTIVATION + perBase - 1L) / perBase);
+            sb.ensureCapacity(times * (baseMana.length() + 1)); // sized once: a large Amount would grow it by doubling
             sb.append(baseMana);
-            for (int i = 1; i < amount; i++) {
+            for (int i = 1; i < times; i++) {
                 sb.append(" ").append(baseMana);
             }
         }
-        return sb.toString();
+        // moxgate 0096 (engine limits 0141): one activation spells out at most EngineLimits.MANA_PER_ACTIVATION units
+        return EngineLimits.mana(sb.toString());
     }
 
     public static CardCollectionView orderCardsByTheirOwners(Game game, CardCollectionView list, ZoneType dest, SpellAbility sa) {
@@ -961,6 +1100,12 @@ public final class GameActionUtil {
             return;
         }
 
+        // moxgate 0096: drop the pending delve / offering / emerge choices NOW, while the host is still the spell on
+        // the stack that carries them (the zone swap below puts the old card back). CostPayment.refundPayment, called
+        // at the end, untaps the helpers on EVERY abort path: stock did it here only for a spell that came from a
+        // zone, so a cancelled waterbend / TapCreaturesForMana ability left its helpers tapped.
+        CostPayment.discardDeferredCosts(ability);
+
         if (fromZone != null && !fromZone.is(ZoneType.None)) { // and not a copy
             // add back to where it came from, hopefully old state
             // skip GameAction
@@ -1004,13 +1149,11 @@ public final class GameActionUtil {
             if (ability.hasParam("Prototype")) {
                 oldCard.removeCloneState(oldCard.getPrototypeTimestamp());
             }
-
-            for (Card c : ability.getTappedForConvoke()) {
-                c.setTapped(false);
-            }
         }
 
         if (ability.getApi() == ApiType.Charm) {
+            // moxgate 0096: a reversed cast un-chooses its modes: un-face the dilemma they counted (CR 700.17, 733.1; Sisko)
+            CharmEffect.unfaceDilemma(ability);
             // reset chain
             ability.setSubAbility(null);
             ability.setChosenList(null);

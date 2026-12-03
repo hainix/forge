@@ -24,7 +24,6 @@ import forge.card.mana.ManaCost;
 import forge.game.Game;
 import forge.game.GameActionUtil;
 import forge.game.GameObject;
-import forge.game.ability.AbilityKey;
 import forge.game.ability.AbilityUtils;
 import forge.game.ability.ApiType;
 import forge.game.ability.effects.CharmEffect;
@@ -36,6 +35,7 @@ import forge.game.mana.ManaPool;
 import forge.game.mana.ManaRefundService;
 import forge.game.spellability.OptionalCostValue;
 import forge.game.spellability.SpellAbility;
+import forge.game.spellability.TakeBack;
 import forge.game.staticability.StaticAbilityManaConvert;
 import forge.game.zone.Zone;
 import forge.game.zone.ZoneType;
@@ -48,7 +48,6 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.stream.Collectors;
 
 /**
@@ -95,7 +94,15 @@ public class PlaySpellAbility {
         boolean castFaceDown = sa.isCastFaceDown();
         boolean flippedToCast = sa.isSpell() && source.isFaceDown();
 
-        sa = chooseOptionalAdditionalCosts(p, sa);
+        // moxgate 0151: the optional-cost pickers (kicker, buyback, multikicker, splice) are part of the cast in progress
+        final TakeBack.Frame optionalCostFrame = TakeBack.open(p, sa);
+        try {
+            sa = chooseOptionalAdditionalCosts(p, sa);
+        } catch (final TakeBack takenBack) {
+            sa = null; // the player took the cast back: the existing "no spell" exit
+        } finally {
+            TakeBack.close(optionalCostFrame);
+        }
         if (sa == null) {
             return false;
         }
@@ -413,9 +420,13 @@ public class PlaySpellAbility {
         }
 
         sourceAbility.clearManaPaid();
+        // moxgate 0096: helpers (waterbend / convoke-like) tapped by THIS payment come back untapped when it is
+        // declined; the taps an earlier, completed payment of the same ability made stay.
+        final CardCollection helpersBefore = new CardCollection(sourceAbility.getTappedForConvoke());
         boolean paid = p.getController().payManaCost(cost.getCostMana(), sourceAbility, prompt, null, hcd.isEffect());
         if (!paid) {
             new ManaRefundService(sourceAbility).refundManaPaid();
+            CostPayment.abandonPayment(sourceAbility, helpersBefore);
         }
         return paid;
     }
@@ -468,8 +479,10 @@ public class PlaySpellAbility {
             toPay.setXManaCostPaid(ability.getXManaCostPaid(), xColor);
         }
 
-        CardCollection cardsToDelve = new CardCollection();
-        CostAdjustment.adjust(toPay, ability, activator, cardsToDelve, false, effect);
+        // moxgate 0096: the delve exile and the offering / emerge sacrifice this pass chooses are only RECORDED here
+        // (cardsToDelveOut = null); CostPayment.commitDeferredCosts performs them after every cost part is paid.
+        final CardCollection helpersBefore = new CardCollection(ability.getTappedForConvoke());
+        CostAdjustment.adjust(toPay, ability, activator, null, false, effect);
 
         Card offering = null;
         Card emerge = null;
@@ -477,6 +490,7 @@ public class PlaySpellAbility {
         if (ability.isOffering()) {
             if (ability.getSacrificedAsOffering() == null) {
                 System.out.println("Sacrifice input for Offering cancelled");
+                CostPayment.abandonPayment(ability, helpersBefore);
                 return false;
             }
             offering = ability.getSacrificedAsOffering();
@@ -484,6 +498,7 @@ public class PlaySpellAbility {
         if (ability.isEmerge()) {
             if (ability.getSacrificedAsEmerge() == null) {
                 System.out.println("Sacrifice input for Emerge cancelled");
+                CostPayment.abandonPayment(ability, helpersBefore);
                 return false;
             }
             emerge = ability.getSacrificedAsEmerge();
@@ -500,13 +515,16 @@ public class PlaySpellAbility {
             // Input is somehow clearing out the offering card?
 
             if (!controller.applyManaToCost(toPay, ability, prompt, matrix, effect)) {
-                return handleOfferingConvokeAndDelve(ability, cardsToDelve, true);
+                // moxgate 0096: declined / unpayable - nothing was exiled or sacrificed, so dropping the pending
+                // choices and giving the helpers back is the whole undo
+                CostPayment.abandonPayment(ability, helpersBefore);
+                return false;
             }
 
             source.setXManaCostPaidByColor(toPay.getXManaCostPaidByColor());
         }
 
-        // Handle convoke and offerings
+        // Handle convoke and offerings (kept pending until CostPayment.commitDeferredCosts)
         if (ability.isOffering()) {
             if (ability.getSacrificedAsOffering() == null && offering != null) {
                 ability.setSacrificedAsOffering(offering);
@@ -517,48 +535,7 @@ public class PlaySpellAbility {
                 ability.setSacrificedAsEmerge(emerge);
             }
         }
-        return handleOfferingConvokeAndDelve(ability, cardsToDelve, false);
-    }
-
-    private static boolean handleOfferingConvokeAndDelve(final SpellAbility ability, CardCollection cardsToDelve, boolean manaInputCancelled) {
-        final Card hostCard = ability.getHostCard();
-        final Game game = hostCard.getGame();
-        final CardZoneTable table = new CardZoneTable(game.getLastStateBattlefield(), game.getLastStateGraveyard());
-        Map<AbilityKey, Object> params = AbilityKey.newMap();
-        AbilityKey.addCardZoneTableParams(params, table);
-
-        if (!manaInputCancelled && !cardsToDelve.isEmpty()) {
-            for (final Card c : cardsToDelve) {
-                hostCard.addDelved(c);
-                final Card d = game.getAction().exile(c, null, params);
-                hostCard.addExiledCard(d);
-                d.setExiledWith(hostCard);
-                d.setExiledBy(hostCard.getController());
-                d.setExiledSA(ability);
-            }
-        }
-        if (ability.isOffering() && ability.getSacrificedAsOffering() != null) {
-            final Card offering = ability.getSacrificedAsOffering();
-            offering.setUsedToPay(false);
-            if (!manaInputCancelled) {
-                game.getAction().sacrifice(new CardCollection(offering), ability, false, params);
-            }
-            ability.resetSacrificedAsOffering();
-        }
-        if (ability.isEmerge() && ability.getSacrificedAsEmerge() != null) {
-            final Card emerge = ability.getSacrificedAsEmerge();
-            emerge.setUsedToPay(false);
-            if (!manaInputCancelled) {
-                game.getAction().sacrifice(new CardCollection(emerge), ability, false, params);
-                ability.setSacrificedAsEmerge(game.getChangeZoneLKIInfo(emerge));
-            } else {
-                ability.resetSacrificedAsEmerge();
-            }
-        }
-        if (!table.isEmpty() && !manaInputCancelled) {
-            table.triggerChangesZoneAll(game, ability);
-        }
-        return !manaInputCancelled;
+        return true;
     }
 
     public static void playSaWithoutPayingManaCost(final PlayerController controller, SpellAbility sa, boolean mayChooseNewTargets) {
@@ -578,7 +555,19 @@ public class PlaySpellAbility {
         return req.playAbility(!useOldTargets, false, true);
     }
 
+    /** moxgate 0151: the activation in progress, so a decision asked inside it can be taken back (see {@link TakeBack}). */
+    private TakeBack.Frame frame;
+
     public final boolean playAbility(final boolean mayChooseTargets, final boolean isFree, final boolean skipStack) {
+        frame = TakeBack.open(ability.getActivatingPlayer(), ability);
+        try {
+            return playAbilityInFrame(mayChooseTargets, isFree, skipStack);
+        } finally {
+            TakeBack.close(frame);
+        }
+    }
+
+    private boolean playAbilityInFrame(final boolean mayChooseTargets, final boolean isFree, final boolean skipStack) {
         final Player player = ability.getActivatingPlayer();
         final Game game = player.getGame();
         boolean refreeze = game.getStack().isFrozen();
@@ -589,6 +578,7 @@ public class PlaySpellAbility {
                 game.setTopLibsCast();
             }
 
+            try {
             if (ability.getApi() == ApiType.Charm) {
                 if (ability.isAnnouncing("X")) {
                     needX = ability.getPayCosts().hasXInAnyCostPart();
@@ -606,6 +596,11 @@ public class PlaySpellAbility {
             }
 
             ability = AbilityUtils.addSpliceEffects(ability);
+            } catch (final TakeBack takenBack) {
+                // moxgate 0151: taken back at the mode, X or splice prompt: nothing was moved or paid yet
+                game.clearTopLibsCast(ability);
+                return false;
+            }
         }
 
         // used to rollback
@@ -621,24 +616,38 @@ public class PlaySpellAbility {
             if (fromZone != null) {
                 zonePosition = fromZone.getCards().indexOf(c);
             }
+            // moxgate 0151: a replacement-effect choice made while the card moves to the stack is not asked as a take-back
+            frame.hold();
             ability.setHostCard(game.getAction().moveToStack(c, ability));
+            frame.release();
             ability.changeText();
         }
 
         if (!ability.isCopied()) {
             ability.resetPaidHash();
             ability.setPaidLife(0);
+            // moxgate 0096: the helpers (convoke / improvise / waterbend) a previous activation of this ability
+            // tapped are not this attempt's to untap on an abort.
+            ability.clearTappedForConvoke();
         }
 
+        // moxgate 0151: the multikicker / replicate / casualty counts are asked here, with the card already on the stack
+        boolean keywordCostTakenBack = false;
         if (ability.isSpell() && !c.isCopiedSpell()) {
-            ability = GameActionUtil.addExtraKeywordCost(ability);
+            try {
+                ability = GameActionUtil.addExtraKeywordCost(ability);
+            } catch (final TakeBack takenBack) {
+                keywordCostTakenBack = true; // the abort below puts the card back
+            }
         }
 
         Cost abCost = ability.getPayCosts();
         CostPayment payment = new CostPayment(abCost, ability);
+        frame.setPayment(payment);
 
         boolean manaColorConversion = false;
 
+        frame.hold(); // moxgate 0151: the mana-conversion statics below may ask the player; that is not a take-back point
         if (!ability.isCopied()) {
             if (ability.isSpell()) { // Apply by Option
                 if (option != null && option.applyManaConvert(payment)) {
@@ -665,6 +674,8 @@ public class PlaySpellAbility {
             }
         }
 
+        frame.release();
+
         // reset is also done early here, because if an ability is canceled from targeting it might otherwise lead to refunding mana from earlier cast
         ability.clearManaPaid();
         ability.getPayingManaAbilities().clear();
@@ -672,15 +683,23 @@ public class PlaySpellAbility {
         // This line makes use of short-circuit evaluation of boolean values, that is each subsequent argument
         // is only executed or evaluated if the first argument does not suffice to determine the value of the expression
         // because of Selective Snare do announceType first
-        boolean preCostRequisites = announceType() && announceValuesLikeX() &&
-            ability.checkRestrictions(player) &&
-            (!mayChooseTargets || ability.setupTargets()) &&
-            ability.canCastTiming(player) &&
-            ability.isLegalAfterStack();
+        boolean preCostRequisites = false;
+        boolean prerequisitesMet = false;
+        try {
+            preCostRequisites = !keywordCostTakenBack && announceType() && announceValuesLikeX() &&
+                ability.checkRestrictions(player) &&
+                (!mayChooseTargets || ability.setupTargets()) &&
+                ability.canCastTiming(player) &&
+                ability.isLegalAfterStack();
 
-        // Freeze the stack just before we start paying costs but after the ability is fully set up
-        game.getStack().freezeStack(skipStack ? null : ability);
-        final boolean prerequisitesMet = preCostRequisites && (isFree || payment.payCost(controller.getCostDecisionMaker(player, ability, ability.isTrigger())));
+            // Freeze the stack just before we start paying costs but after the ability is fully set up
+            game.getStack().freezeStack(skipStack ? null : ability);
+            prerequisitesMet = preCostRequisites && (isFree || payment.payCost(controller.getCostDecisionMaker(player, ability, ability.isTrigger())));
+        } catch (final TakeBack takenBack) {
+            // moxgate 0151: taken back at a prompt before the ability was complete: the ordinary failed-prerequisite abort below
+            game.getStack().freezeStack(skipStack ? null : ability);
+            prerequisitesMet = false;
+        }
 
         game.clearTopLibsCast(ability);
 
@@ -716,15 +735,31 @@ public class PlaySpellAbility {
             //track when planeswalker ultimates are activated
             player.getAchievementTracker().onSpellAbilityPlayed(ability);
 
-            if (skipStack) {
-                AbilityUtils.resolve(ability);
-                // Should unfreeze stack (but if it was a RE with a cause better to let it be handled by that)
-                if (!ability.isReplacementAbility()) {
+            // moxgate 0151: a mana ability is not complete until its mana is made (its color / combination prompt can still be taken back)
+            if (!ability.isManaAbility()) {
+                frame.commit();
+            }
+            try {
+                if (skipStack) {
+                    AbilityUtils.resolve(ability);
+                    // Should unfreeze stack (but if it was a RE with a cause better to let it be handled by that)
+                    if (!ability.isReplacementAbility()) {
+                        game.getStack().unfreezeStack();
+                    }
+                } else {
+                    ensureAbilityHasDescription(ability);
+                    game.getStack().addAndUnfreeze(ability);
+                }
+            } catch (final TakeBack takenBack) {
+                // moxgate 0151: taken back before the mana was made: the tap and any mana paid for it come back, no mana appears
+                TakeBack.undoManaAbility(ability);
+                if (!refreeze) {
                     game.getStack().unfreezeStack();
                 }
-            } else {
-                ensureAbilityHasDescription(ability);
-                game.getStack().addAndUnfreeze(ability);
+                if (manaColorConversion) {
+                    manapool.restoreColorReplacements();
+                }
+                return false;
             }
 
             if (manaColorConversion) {

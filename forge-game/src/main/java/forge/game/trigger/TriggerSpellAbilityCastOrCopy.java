@@ -75,7 +75,17 @@ public class TriggerSpellAbilityCastOrCopy extends Trigger {
             System.out.println("TriggerSpellAbilityCast performTest encountered spellAbility == null. runParams2 = " + runParams);
             return false;
         }
-        final Card cast = spellAbility.getHostCard();
+        Card cast = spellAbility.getHostCard();
+        // moxgate 0096 (activation lookback, br-20261106-sd4272): an ability's costs are paid before this trigger is
+        // checked, and a cost can move the host ("Exile CARDNAME from your graveyard", cycling's discard). The ability
+        // was activated from where the host WAS (CR 602.2, 601.2i), so test the host as a last-known copy that still sits
+        // in that zone. Only when the host really changed zone: otherwise the live host is tested, as before.
+        final forge.game.zone.Zone activatedFrom = spellAbility.isActivatedAbility() ? spellAbility.getActivationZone() : null;
+        if (activatedFrom != null && cast != null
+                && (cast.getZone() == null || !cast.getZone().is(activatedFrom.getZoneType()))) {
+            cast = forge.game.card.CardCopyService.getLKICopy(cast);
+            cast.setLastKnownZone(activatedFrom);
+        }
 
         if (hasParam("ValidActivatingPlayer")) {
             Player activator = (Player) runParams.get(AbilityKey.Activator);
