@@ -4,7 +4,6 @@ import java.util.Map;
 
 import forge.game.card.*;
 import forge.game.replacement.ReplacementType;
-import org.apache.commons.lang3.tuple.Pair;
 
 import com.google.common.collect.HashMultiset;
 import com.google.common.collect.ImmutableList;
@@ -144,16 +143,16 @@ public class CountersRemoveEffect extends SpellAbilityEffect {
                 }
                 if (type.equals("All")) {
                     for (Multiset.Entry<CounterType> e : Lists.newArrayList(tgtPlayer.getCounters().entrySet())) {
-                        totalRemoved += tgtPlayer.subtractCounter(e.getElement(), e.getCount(), activator);
+                        totalRemoved = forge.game.EngineLimits.saturatingPlus(totalRemoved, tgtPlayer.subtractCounter(e.getElement(), e.getCount(), activator)); // moxgate 0141: saturating (a sum of removals past the int ceiling wrapped negative)
                     }
                 } else {
                     if (num.equals("All")) {
                         cntToRemove = tgtPlayer.getCounters(counterType);
                     }
                     if (type.equals("Any")) {
-                        totalRemoved += removeAnyType(tgtPlayer, cntToRemove, sa);
+                        totalRemoved = forge.game.EngineLimits.saturatingPlus(totalRemoved, removeAnyType(tgtPlayer, cntToRemove, sa)); // moxgate 0141: saturating (a sum of removals past the int ceiling wrapped negative)
                     } else {
-                        totalRemoved += tgtPlayer.subtractCounter(counterType, cntToRemove, activator);
+                        totalRemoved = forge.game.EngineLimits.saturatingPlus(totalRemoved, tgtPlayer.subtractCounter(counterType, cntToRemove, activator)); // moxgate 0141: saturating (a sum of removals past the int ceiling wrapped negative)
                     }
                 }
             }
@@ -171,11 +170,11 @@ public class CountersRemoveEffect extends SpellAbilityEffect {
             final Zone zone = game.getZoneOf(gameCard);
             if (type.equals("All")) {
                 for (Multiset.Entry<CounterType> e : Lists.newArrayList(gameCard.getCounters().entrySet())) {
-                    totalRemoved += gameCard.subtractCounter(e.getElement(), e.getCount(), activator);
+                    totalRemoved = forge.game.EngineLimits.saturatingPlus(totalRemoved, gameCard.subtractCounter(e.getElement(), e.getCount(), activator)); // moxgate 0141: saturating (a sum of removals past the int ceiling wrapped negative)
                 }
                 game.updateLastStateForCard(gameCard);
             } else if (type.equals("Any")) {
-                totalRemoved += removeAnyType(gameCard, cntToRemove, sa);
+                totalRemoved = forge.game.EngineLimits.saturatingPlus(totalRemoved, removeAnyType(gameCard, cntToRemove, sa)); // moxgate 0141: saturating (a sum of removals past the int ceiling wrapped negative)
             } else {
                 if (!gameCard.canRemoveCounters(counterType)) {
                     continue;
@@ -204,14 +203,14 @@ public class CountersRemoveEffect extends SpellAbilityEffect {
                 if (removeFromCard > 0) {
                     gameCard.subtractCounter(counterType, removeFromCard, activator);
                     if (rememberRemoved) {
-                        for (int i = 0; i < removeFromCard; i++) {
-                            // TODO might need to be more specific
-                            source.addRemembered(Pair.of(counterType, i));
-                        }
+                        // TODO might need to be more specific
+                        // moxgate 0141: one entry per counter up to EngineLimits.COUNTER_TRIGGERS_PER_EVENT, then ONE entry standing for the
+                        // rest ("CounterNum$ All" reads up to 2^31 and a pair per counter was a heap crash); Count$RememberedSize stays exact
+                        source.addRemembered(forge.game.EngineLimits.rememberedRemoval(counterType, removeFromCard));
                     }
                     game.updateLastStateForCard(gameCard);
 
-                    totalRemoved += removeFromCard;
+                    totalRemoved = forge.game.EngineLimits.saturatingPlus(totalRemoved, removeFromCard); // moxgate 0141: saturating (a sum of removals past the int ceiling wrapped negative)
                 }
             }
         }
@@ -238,7 +237,7 @@ public class CountersRemoveEffect extends SpellAbilityEffect {
         final Multiset<CounterType> tgtCounters = HashMultiset.create(entity.getCounters());
         for (CounterType ct : ImmutableList.copyOf(tgtCounters.elementSet())) {
             if (!entity.canRemoveCounters(ct)) {
-                tgtCounters.remove(ct);
+                tgtCounters.setCount(ct, 0); // moxgate 0138: the whole type, not one counter
             }
         }
 
@@ -251,7 +250,8 @@ public class CountersRemoveEffect extends SpellAbilityEffect {
 
             int max = Math.min(cntToRemove, tgtCounters.count(chosenType));
             // remove selection so player can't cheat additional trigger by choosing the same type multiple times
-            tgtCounters.remove(chosenType);
+            // moxgate 0138: the whole type (remove(Object) took one counter, so the type was re-asked and re-counted)
+            tgtCounters.setCount(chosenType, 0);
             int remaining = tgtCounters.size();
             // player must choose enough so he can still reach the amount with other types
             int min = upTo ? 0 : Math.max(1, max - remaining);
@@ -262,16 +262,15 @@ public class CountersRemoveEffect extends SpellAbilityEffect {
             int chosenAmount = pc.chooseNumber(sa, prompt, min, max, params);
 
             if (chosenAmount > 0) {
-                removed += chosenAmount;
+                removed = forge.game.EngineLimits.saturatingPlus(removed, chosenAmount); // moxgate 0141: saturating (a sum of removals past the int ceiling wrapped negative)
                 entity.subtractCounter(chosenType, chosenAmount, activator);
                 if (entity instanceof Card gameCard) {
                     game.updateLastStateForCard(gameCard);
                 }
 
                 if (rememberRemoved) {
-                    for (int i = 0; i < chosenAmount; i++) {
-                        source.addRemembered(Pair.of(chosenType, i));
-                    }
+                    // moxgate 0141: bounded entries, exact count (see the same line in resolve)
+                    source.addRemembered(forge.game.EngineLimits.rememberedRemoval(chosenType, chosenAmount));
                 }
                 cntToRemove -= chosenAmount;
             } else if (upTo) {
