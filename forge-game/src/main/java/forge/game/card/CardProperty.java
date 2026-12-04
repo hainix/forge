@@ -372,13 +372,19 @@ public class CardProperty {
                 return false;
             }
         } else if (property.startsWith("ExiledWithSourceLKI")) {
-            List<Card> exiled = card.getZone().getCardsAddedThisTurn(null);
-            exiled.sort(CardPredicates.compareByGameTimestamp());
-            int idx = exiled.lastIndexOf(card);
-            if (idx == -1) {
-                return false;
+            // moxgate 0136 (prod r1 2026-11-27 s1610, ImprintedCardLeavesExileTest): a card with no zone is a look-back copy
+            // already (TriggerChangesZone hands an imprint host's "forget it when it leaves exile" trigger the battlefield's
+            // "added this turn" entry, which has none), so it is read as its own look-back state instead of throwing.
+            Card lkiExiled = card;
+            if (card.getZone() != null) {
+                List<Card> exiled = card.getZone().getCardsAddedThisTurn(null);
+                exiled.sort(CardPredicates.compareByGameTimestamp());
+                int idx = exiled.lastIndexOf(card);
+                if (idx == -1) {
+                    return false;
+                }
+                lkiExiled = exiled.get(idx);
             }
-            Card lkiExiled = exiled.get(idx);
 
             if (lkiExiled.getExiledWith() == null) {
                 return false;
@@ -518,7 +524,7 @@ public class CardProperty {
                 }
             }
         } else if (property.startsWith("EquippedBy") || property.startsWith("AttachedBy")) {
-            String prop = property.substring(10);
+            String prop = property.substring(10).trim(); // "AttachedBy Valid X": no leading space into getDefinedCards
             if (!StringUtils.isBlank(prop)) {
                 boolean found = false;
                 for (final Card c : AbilityUtils.getDefinedCards(source, prop, spellAbility)) {
