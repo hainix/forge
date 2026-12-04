@@ -756,10 +756,12 @@ public class SpecialCardAi {
         public static Pair<Integer, Integer> getPumpedPT(Player ai, int power, int toughness) {
             int energy = ai.getCounters(CounterEnumType.ENERGY);
             if (energy > 0) {
-                int numActivations = energy / 3;
+                // moxgate 0145: energy is a game number (up to 2^31), so energy / 3 doublings was up to 7e8 passes; an int
+                // saturates after 31 of them, so more change nothing.
+                int numActivations = Math.min(energy / 3, 31);
                 for (int i = 0; i < numActivations; i++) {
-                    power *= 2;
-                    toughness *= 2;
+                    power = forge.game.EngineLimits.saturatingTimes(power, 2);
+                    toughness = forge.game.EngineLimits.saturatingTimes(toughness, 2);
                 }
             }
 
@@ -1840,14 +1842,32 @@ public class SpecialCardAi {
     // The Scarab God
     public static class TheScarabGod {
         public static AiAbilityDecision consider(final Player ai, final SpellAbility sa) {
-            Card bestOppCreat = ComputerUtilCard.getBestAI(CardLists.filter(ai.getOpponents().getCardsIn(ZoneType.Graveyard), CardPredicates.CREATURES));
-            Card worstOwnCreat = ComputerUtilCard.getWorstAI(CardLists.filter(ai.getCardsIn(ZoneType.Graveyard), CardPredicates.CREATURES));
-
+            // moxgate 0144: pick only creatures the ability can target (Lazotep Quarry: "YouOwn+cmcEQX"). X is
+            // free until announced, so a Count$xPaid X is tried as each candidate's mana value, up to what the AI can pay.
+            final boolean xPaid = sa.getSVar("X").equals("Count$xPaid");
+            final Integer priorX = sa.getXManaCostPaid();
+            final int maxX = xPaid ? ComputerUtilCost.setMaxXValue(sa, ai, false) : 0;
             sa.resetTargets();
-            if (bestOppCreat != null) {
-                sa.getTargets().add(bestOppCreat);
-            } else if (worstOwnCreat != null) {
-                sa.getTargets().add(worstOwnCreat);
+            final java.util.function.Predicate<Card> legal = c -> {
+                if (xPaid) {
+                    if (c.getCMC() > maxX) {
+                        return false;
+                    }
+                    sa.setXManaCostPaid(c.getCMC());
+                }
+                return c.isCreature() && sa.canTarget(c);
+            };
+            Card bestOppCreat = ComputerUtilCard.getBestAI(CardLists.filter(ai.getOpponents().getCardsIn(ZoneType.Graveyard), legal));
+            Card worstOwnCreat = ComputerUtilCard.getWorstAI(CardLists.filter(ai.getCardsIn(ZoneType.Graveyard), legal));
+
+            final Card chosen = bestOppCreat != null ? bestOppCreat : worstOwnCreat;
+            if (chosen != null) {
+                sa.getTargets().add(chosen);
+                if (xPaid) {
+                    sa.setXManaCostPaid(chosen.getCMC());
+                }
+            } else if (xPaid) {
+                sa.setXManaCostPaid(priorX); // the candidates' trial values are not left behind
             }
 
             if (!sa.getTargets().isEmpty()) {
@@ -1999,7 +2019,16 @@ public class SpecialCardAi {
             final int loyalty = source.getCounters(CounterEnumType.LOYALTY);
             int x = -1, best = 0;
             Card single = null;
-            for (int i = 0; i < loyalty; i++) {
+            // moxgate 0145: loyalty is a game number (up to 2^31) and each X filters the whole battlefield. "Mana value X or less"
+            // selects the same permanents for every X past the biggest mana value in play, while the cost -i only grows, so no later
+            // X can win (only a strictly better net is kept): stop one past it. The X left on the ability by a loop that
+            // found nothing is the last one tried, as before.
+            int reach = 0;
+            for (final Card c : game.getCardsIn(origin)) {
+                reach = Math.max(reach, c.getCMC());
+            }
+            final int limit = Math.min(loyalty, reach + 2);
+            for (int i = 0; i < limit; i++) {
                 sa.setXManaCostPaid(i);
                 oppType = CardLists.filterControlledBy(game.getCardsIn(origin), ai.getOpponents());
                 oppType = AbilityUtils.filterListByType(oppType, sa.getParam("ChangeType"), sa);
@@ -2014,6 +2043,9 @@ public class SpecialCardAi {
                         single = null;
                     }
                 }
+            }
+            if (limit < loyalty) {
+                sa.setXManaCostPaid(loyalty - 1); // moxgate 0145: what the full loop left behind
             }
             // check if +1 would be sufficient
             if (single != null) {
