@@ -54,6 +54,22 @@ public abstract class SpellAbilityAi extends SpellAbilityEffect {
     };
 
     public final AiAbilityDecision canPlayWithSubs(final Player aiPlayer, final SpellAbility sa) {
+        // moxgate patch 0017 (loops lane): the deterministic run-away cap, asked for EVERY ability before any
+        // API-specific logic runs. The stock ComputerUtil.preventRunAwayActivations lives in the else branch of
+        // canPlayWithoutRestrict, so an ability with AILogic$ never reaches it, and it counts per SpellAbility
+        // object, so a token copy resets it. See ComputerUtil.activationCapReached.
+        if (ComputerUtil.activationCapReached(aiPlayer, sa)) {
+            return new AiAbilityDecision(0, AiPlayDecision.StopRunawayActivations);
+        }
+        // moxgate 0017 (br-20261120-4bkzn2, br-20261201-choqb2): ONE no-affordable-X guard for every API class. X is fixed here,
+        // before any class reads it, and a free X ({X} in the mana cost, Count$xPaid) the AI can only pay at 0 is no cast: it is
+        // legal (CR 107.3b) and does nothing. Stock repeated this per class (DestroyAi, AttachAi, ChangeZoneAi, some branches
+        // only) and a class that forgot cast for X=0 (ControlGainAi, CopyPermanentAi, TapAi ignore setMaxXValue's result).
+        // A converge spell keeps its own handling (PermanentAi: X=0 still scales by colours spent).
+        if (sa.getRootAbility().costHasManaX() && "Count$xPaid".equals(sa.getSVar("X")) && !sa.getHostCard().hasConverge()
+                && ComputerUtilCost.setMaxXValue(sa, aiPlayer, sa.isTrigger()) <= 0) {
+            return new AiAbilityDecision(0, AiPlayDecision.CantAffordX);
+        }
         AiAbilityDecision decision = canPlay(aiPlayer, sa);
         if (!decision.willingToPlay() && !"PlayForSub".equals(sa.getParam("AILogic"))) {
             return decision;
@@ -182,8 +198,18 @@ public abstract class SpellAbilityAi extends SpellAbilityEffect {
             return false;
         }
 
-        // a mandatory SA without target candidates doesn't need to go any deeper
-        if (sa.usesTargeting() && mandatory && sa.getTargetRestrictions().getNumCandidates(sa) == 0) {
+        // A mandatory SA without target candidates doesn't need to go any deeper -- UNLESS it has a
+        // SubAbility chain, whose own targeting (mandatory or not) this shortcut would otherwise skip
+        // entirely. Raubahn, Bull of Ala Mhigo is the motivating case: `TrigPump` (`ValidTgts$
+        // Equipment.YouCtrl | TargetMin$ 0 | SubAbility$ DBAttach`) legitimately has zero candidates
+        // whenever the AI controls no Equipment, and TargetMin$0 makes isTargetNumberValid() true with
+        // zero targets chosen -- so this branch used to return `true` immediately without ever reaching
+        // doTriggerNoCostWithSubs, which is the ONLY place that walks into `DBAttach`'s OWN mandatory
+        // "target attacking creature" restriction (chkDrawbackWithSubs). The trigger then gets pushed
+        // to the stack with the whole target chain empty, including the mandatory sub-target, and fails
+        // MagicStack.hasLegalTargeting ("Couldn't add to stack, failed to target") on every attack.
+        if (sa.usesTargeting() && mandatory && sa.getTargetRestrictions().getNumCandidates(sa) == 0
+                && sa.getSubAbility() == null) {
             return sa.isTargetNumberValid();
         }
 
@@ -191,6 +217,12 @@ public abstract class SpellAbilityAi extends SpellAbilityEffect {
     }
 
     public final AiAbilityDecision doTriggerNoCostWithSubs(final Player aiPlayer, final SpellAbility sa, final boolean mandatory) {
+        // moxgate 0017 (ward target preference): stock never ward-checks a TRIGGER (ComputerUtilCost.canPayCost skips !sa.isTrigger()), so the AI
+        // aimed Meteor Golem at a warded creature it had no mana left to pay for. Prefer a target whose ward it can pay.
+        return WardTargetPreference.prefer(aiPlayer, sa, () -> doTriggerNoCostWithSubsUnguarded(aiPlayer, sa, mandatory));
+    }
+
+    private AiAbilityDecision doTriggerNoCostWithSubsUnguarded(final Player aiPlayer, final SpellAbility sa, final boolean mandatory) {
         AiAbilityDecision decision = doTriggerNoCost(aiPlayer, sa, mandatory);
 
         if (!decision.willingToPlay() && !"Always".equals(sa.getParam("AILogic"))) {
@@ -282,6 +314,48 @@ public abstract class SpellAbilityAi extends SpellAbilityEffect {
     }
 
     /**
+     * MOXGATE: dedupe the "default (ie. inherited from base class) implementation" hints below.
+     *
+     * They are developer hints, printed unconditionally on EVERY call, straight to System.err.
+     * On a hosted server that is a denial-of-service vector rather than a hint: on 2026-09-08 an
+     * AI loop over Vexing Puzzlebox + Six-Sided Die emitted the chooseSingleCard line ~630,000
+     * times a SECOND for roughly eleven hours. The collector ingesting container logs grew a
+     * 400GB / 1.1-billion-row table, filled the box's root filesystem to zero bytes, and took the
+     * site down. That loop is a separate defect; a warning must not be able to fill a disk
+     * however often its call site runs.
+     *
+     * One line per (method, card, AI class): the volume becomes a function of the CARD POOL
+     * rather than of how often the AI runs, and every distinct hint a developer would act on is
+     * still printed exactly once. The cap bounds the set itself, so a pathological variety of
+     * keys cannot grow it without limit.
+     */
+    private static final java.util.Set<String> WARNED_DEFAULT_IMPLS = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final int WARNED_DEFAULT_IMPLS_CAP = 2000;
+
+    /** Visible for tests: forget every recorded hint. */
+    public static void resetDefaultImplWarnings() {
+        WARNED_DEFAULT_IMPLS.clear();
+    }
+
+    /** Distinct hints recorded so far (visible for tests). */
+    public static int defaultImplWarningCount() {
+        return WARNED_DEFAULT_IMPLS.size();
+    }
+
+    private void warnDefaultImpl(final String method, final SpellAbility sa) {
+        final Card host = sa == null ? null : sa.getHostCard();
+        final String cardName = host == null ? null : host.getName();
+        final String key = method + '|' + cardName + '|' + this.getClass().getName();
+        if (WARNED_DEFAULT_IMPLS.size() >= WARNED_DEFAULT_IMPLS_CAP || !WARNED_DEFAULT_IMPLS.add(key)) {
+            return;
+        }
+        // Text preserved verbatim so existing log greps keep matching.
+        System.err.println(cardName == null
+                ? "Warning: default (ie. inherited from base class) implementation of " + method + " is used for " + this.getClass().getName() + ". Consider declaring an overloaded method"
+                : "Warning: default (ie. inherited from base class) implementation of " + method + " is used by " + cardName + " for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+    }
+
+    /**
      * Handles the AI decision to play a sub-SpellAbility
      */
     public AiAbilityDecision chkDrawback(final Player aiPlayer, final SpellAbility sa) {
@@ -292,14 +366,14 @@ public abstract class SpellAbilityAi extends SpellAbilityEffect {
                 return new AiAbilityDecision(0, AiPlayDecision.TargetingFailed);
             }
             // but if it does, it should override this function
-            System.err.println("Warning: default (ie. inherited from base class) implementation of chkAIDrawback is used by " + sa.getHostCard().getName() + " for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+            warnDefaultImpl("chkAIDrawback", sa);
             return new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);
         }
         return new AiAbilityDecision(100, AiPlayDecision.WillPlay);
     }
 
     public boolean confirmAction(Player player, SpellAbility sa, PlayerActionConfirmMode mode, String message, Map<String, Object> params) {
-        System.err.println("Warning: default (ie. inherited from base class) implementation of confirmAction is used by " + sa.getHostCard().getName() + " for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+        warnDefaultImpl("confirmAction", sa);
         return true;
     }
 
@@ -332,40 +406,40 @@ public abstract class SpellAbilityAi extends SpellAbilityEffect {
     }
 
     public SpellAbility chooseSingleSpellAbility(Player player, SpellAbility sa, List<SpellAbility> spells, Map<String, Object> params) {
-        System.err.println("Warning: default (ie. inherited from base class) implementation of chooseSingleSpellAbility is used by " + sa.getHostCard().getName() + " for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+        warnDefaultImpl("chooseSingleSpellAbility", sa);
         return spells.get(0);
     }
 
     protected Card chooseSingleCard(Player ai, SpellAbility sa, Iterable<Card> options, boolean isOptional, Player targetedPlayer, Map<String, Object> params) {
-        System.err.println("Warning: default (ie. inherited from base class) implementation of chooseSingleCard is used by " + sa.getHostCard().getName() + " for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+        warnDefaultImpl("chooseSingleCard", sa);
         return Iterables.getFirst(options, null);
     }
 
     protected Player chooseSinglePlayer(Player ai, SpellAbility sa, Iterable<Player> options, Map<String, Object> params) {
-        System.err.println("Warning: default (ie. inherited from base class) implementation of chooseSinglePlayer is used by " + sa.getHostCard().getName() + " for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+        warnDefaultImpl("chooseSinglePlayer", sa);
         return Iterables.getFirst(options, null);
     }
 
     protected GameEntity chooseSingleAttackableEntity(Player ai, SpellAbility sa, Iterable<GameEntity> options, Map<String, Object> params) {
-        System.err.println("Warning: default (ie. inherited from base class) implementation of chooseSinglePlayerOrPlaneswalker is used for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+        warnDefaultImpl("chooseSinglePlayerOrPlaneswalker", null);
         return Iterables.getFirst(options, null);
     }
 
     public String chooseCardName(Player ai, SpellAbility sa, List<ICardFace> faces) {
-        System.err.println("Warning: default (ie. inherited from base class) implementation of chooseCardName is used for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+        warnDefaultImpl("chooseCardName", null);
 
         final ICardFace face = Iterables.getFirst(faces, null);
         return face == null ? "" : face.getName();
     }
 
     public ICardFace chooseCardFace(Player ai, SpellAbility sa, List<ICardFace> faces) {
-        System.err.println("Warning: default (ie. inherited from base class) implementation of chooseCardFace is used for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+        warnDefaultImpl("chooseCardFace", null);
 
         return Iterables.getFirst(faces, null);
     }
 
     public CardState chooseCardState(Player ai, SpellAbility sa, List<CardState> faces, Map<String, Object> params) {
-        System.err.println("Warning: default (ie. inherited from base class) implementation of chooseCardState is used for " + this.getClass().getName() + ". Consider declaring an overloaded method");
+        warnDefaultImpl("chooseCardState", null);
 
         return Iterables.getFirst(faces, null);
     }
