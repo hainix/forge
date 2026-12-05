@@ -190,6 +190,9 @@ public class DestroyAi extends SpellAbilityAi {
                 list = CardLists.filter(list, c -> c.getShieldCount() == 0 && !ComputerUtil.canRegenerate(ai, c));
             }
 
+            // moxgate 0152: never destroy a creature whose controller is given a better one back (Saw in Half, Generous Gift)
+            list = GiftToTargetedController.dropTargetsOutweighedByGift(ai, sa, list);
+
             // Try to avoid targeting creatures that are dead on board
             list = ComputerUtil.filterCreaturesThatWillDieThisTurn(ai, list);
             if (list.isEmpty()) {
