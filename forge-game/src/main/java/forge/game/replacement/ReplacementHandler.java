@@ -18,6 +18,7 @@
 package forge.game.replacement;
 
 import java.util.*;
+import java.util.function.Supplier;
 
 import forge.game.card.*;
 import forge.game.phase.PhaseType;
@@ -30,6 +31,7 @@ import com.google.common.collect.Multiset;
 import com.google.common.collect.Sets;
 
 import forge.game.CardTraitBase;
+import forge.game.EventFacts;
 import forge.game.Game;
 import forge.game.GameEntity;
 import forge.game.GameEntityCounterTable;
@@ -68,7 +70,75 @@ public class ReplacementHandler {
         game = gameState;
     }
 
+    /**
+     * Read-only sweep scope for the mana solver's per-source replacement checks. Every mana source
+     * runs a Tap/Untap cantHappenCheck (Card.canTap / canUntap) and a ProduceMana lookup, and each
+     * one walked every card in the game and rebuilt its replacement list: sources x board per solve,
+     * which made one solve on a 300-permanent board cost hundreds of ms and a priority window cost
+     * seconds. Inside this scope the battlefield and command-zone candidates for those three events
+     * are gathered once per event and reused; every per-call check (layer, modeCheck, hasRun,
+     * zonesCheck, requirementsCheck, canReplace) still runs on each call, in the same card order.
+     *
+     * Valid only while nothing moves or gains/loses a replacement effect, i.e. inside a test-only
+     * probe (offer gates, AvailableActions). Performance mode only, the same condition under which
+     * those three events already ignore every other zone. Re-entrant: an inner scope shares the outer.
+     */
+    private static final ThreadLocal<Map<ReplacementHandler, Map<ReplacementType, List<Object[]>>>> MANA_SCAN_SCOPE =
+            new ThreadLocal<>();
+
+    public static <T> T withManaScanCache(final Supplier<T> sweep) {
+        if (MANA_SCAN_SCOPE.get() != null) {
+            return sweep.get();
+        }
+        MANA_SCAN_SCOPE.set(new IdentityHashMap<>());
+        try {
+            // moxgate 0077: the same read-only sweep also shares the static-mode index
+            // (CostAdjustment / CantBeCast / CantSacrifice scans); see StaticModeIndex.
+            return forge.game.staticability.StaticModeIndex.withScope(sweep);
+        } finally {
+            MANA_SCAN_SCOPE.remove();
+        }
+    }
+
+    private static boolean isManaScanEvent(final ReplacementType event) {
+        return event == ReplacementType.Tap || event == ReplacementType.Untap || event == ReplacementType.ProduceMana;
+    }
+
+    /** (card zone, effect) pairs for one mana-scan event: every card the performance-mode branch would visit, in forEachCardInGame order. */
+    private List<Object[]> manaScanCandidates(final ReplacementType event) {
+        final List<Object[]> out = new ArrayList<>();
+        game.forEachCardInGame(c -> {
+            final Zone cardZone = game.getZoneOf(c);
+            // Same skip as the performance-mode branch below (a null zone is NOT skipped there either).
+            if (cardZone != null
+                    && cardZone.getZoneType() != ZoneType.Battlefield && cardZone.getZoneType() != ZoneType.Command) {
+                return true;
+            }
+            for (final ReplacementEffect re : c.getReplacementEffects()) {
+                if (event.equals(re.getMode())) {
+                    out.add(new Object[] {cardZone, re});
+                }
+            }
+            return true;
+        }, false);
+        return out;
+    }
+
     public List<ReplacementEffect> getReplacementList(final ReplacementType event, final Map<AbilityKey, Object> runParams, final ReplacementLayer layer) {
+        final Map<ReplacementHandler, Map<ReplacementType, List<Object[]>>> manaScope = MANA_SCAN_SCOPE.get();
+        if (manaScope != null && Spell.isPerformanceMode() && isManaScanEvent(event)) {
+            final List<ReplacementEffect> possible = Lists.newArrayList();
+            // Keyed per handler (one per Game): a second game probed inside the scope gets its own list.
+            final Map<ReplacementType, List<Object[]>> mine =
+                    manaScope.computeIfAbsent(this, h -> new EnumMap<>(ReplacementType.class));
+            for (final Object[] cand : mine.computeIfAbsent(event, this::manaScanCandidates)) {
+                // every per-call check still runs (upstream's collectReplacer is the one copy of them)
+                if (!collectReplacer((ReplacementEffect) cand[1], event, runParams, layer, (Zone) cand[0], possible)) {
+                    break;
+                }
+            }
+            return possible;
+        }
         // only the ETB (Moved to battlefield) path needs a prelist; avoid allocating one for every check
         final boolean etbCheck = ReplacementType.Moved.equals(event) && ZoneType.Battlefield.equals(runParams.get(AbilityKey.Destination));
         final CardCollection preList = etbCheck ? new CardCollection() : null;
@@ -270,6 +340,17 @@ public class ReplacementHandler {
 
         possibleReplacers.remove(chosenRE);
 
+        // moxgate 0071 (br-20261118-b82xrp): a replacement that renames its own host (every "you may have CARDNAME
+        // enter as a copy" clone) has finished copying by the time the row below is written, so its CARDNAME and the
+        // row's source would read the COPIED creature. Keep the host's name and, only when the sentence names it,
+        // the sentence as they were when the effect was chosen; every other row is still described after it ran
+        // (a damage shield's "Shields remain" count is read there).
+        final Card reHost = chosenRE.getHostCard();
+        final String hostNameBefore = reHost == null ? null : reHost.getName();
+        final String descParam = chosenRE.getParamOrDefault("Description", "");
+        final String messageBefore = descParam.contains("CARDNAME") || descParam.contains("NICKNAME")
+                ? chosenRE.getDescription() : null;
+
         chosenRE.setHasRun(true);
         hasRun.add(chosenRE);
         chosenRE.setOtherChoices(possibleReplacers);
@@ -286,8 +367,16 @@ public class ReplacementHandler {
 
         // Log there
         String message = chosenRE.getDescription();
+        // moxgate 0071 (br-20261118-b82xrp): renamed its own host -> the sentence and the source as they were chosen.
+        final boolean renamedHost = hostNameBefore != null && !hostNameBefore.equals(reHost.getName());
+        if (renamedHost && messageBefore != null) {
+            message = messageBefore;
+        }
         if (!StringUtils.isEmpty(message)) {
-            game.fireEvent(new GameEventAddLog(GameLogEntryType.EFFECT_REPLACED, message));
+            // moxgate (Forge Truth E4): the row names the card whose effect this is.
+            game.fireEvent(new GameEventAddLog(GameLogEntryType.EFFECT_REPLACED, message,
+                    reHost == null ? null : CardView.get(reHost),
+                    renamedHost ? EventFacts.byActor(null).objectName(hostNameBefore) : null));
         }
 
         // if its updated, try to call event again
@@ -587,7 +676,19 @@ public class ReplacementHandler {
         if (res != ReplacementResult.NotReplaced) {
             String message = re.getDescription();
             if (!StringUtils.isEmpty(message)) {
-                game.fireEvent(new GameEventAddLog(GameLogEntryType.EFFECT_REPLACED, message));
+                // moxgate (Forge Truth E4): the row names the effect's host card, and when this
+                // effect prevented damage (the engine just recorded the amount in PreventedAmount)
+                // it carries the prevention as data: the preventing card, its controller, the amount.
+                final Object preventedAmount = runParams.get(AbilityKey.PreventedAmount);
+                final Card preventer = re.getHostCard();
+                EventFacts facts = null;
+                if (preventedAmount instanceof Integer amt && amt > 0 && preventer != null) {
+                    facts = EventFacts.of("prevented").cause(preventer.getView())
+                            .player(preventer.getController() == null ? null : preventer.getController().getView())
+                            .causeText(message).amount(amt);
+                }
+                game.fireEvent(new GameEventAddLog(GameLogEntryType.EFFECT_REPLACED, message,
+                        preventer == null ? null : preventer.getView(), facts));
             }
         }
     }
@@ -672,6 +773,7 @@ public class ReplacementHandler {
     public void runReplaceDamage(final boolean isCombat, final CardDamageTable damageMap, final CardDamageTable preventMap,
                                  final GameEntityCounterTable counterTable, final SpellAbility cause) {
         PlayerCollection players = game.getPlayersInTurnOrder();
+        try { // moxgate 0071 (ThrowRecovery): a throw part-way must not leave this run's candidates in the field for the next damage event
         for (int i = 0; i < players.size(); i++) {
             replaceDamageList.add(new HashMap<>());
         }
@@ -716,6 +818,7 @@ public class ReplacementHandler {
             boolean needDivideShield = false;
             boolean needChooseSource = false;
             int shieldAmount = 0;
+            try { // moxgate 0071: the effect's flag and its detached sub ability are put back even when it throws
             if (effectSA != null) {
                 apiType = effectSA.getApi();
                 // Temporary remove sub ability from ReplaceDamage, ReplaceSplitDamage and ReplaceEffect API so they could be run later
@@ -834,11 +937,13 @@ public class ReplacementHandler {
                 }
             }
 
+            } finally {
             // Restore temporary removed SA
             if (needRestoreSubSA) {
                 effectSA.setSubAbility((AbilitySub)bufferedSA);
             }
             chosenRE.setHasRun(false);
+            }
             replaceCandidateMap.remove(chosenRE);
         }
 
@@ -846,6 +951,10 @@ public class ReplacementHandler {
 
         // Finally, run all buffered SA to finish the replacement processing
         executeReplaceDamageBufferedSA(executedDamageMap);
+        } catch (final RuntimeException ex) {
+            replaceDamageList.clear();
+            throw ex;
+        }
     }
 
     /**
