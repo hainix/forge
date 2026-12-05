@@ -27,6 +27,7 @@ import forge.game.player.PlayerActionConfirmMode;
 import forge.game.player.PlayerPredicates;
 import forge.game.spellability.AbilitySub;
 import forge.game.spellability.SpellAbility;
+import forge.game.spellability.TargetChoices;
 import forge.game.spellability.TargetRestrictions;
 import forge.game.staticability.StaticAbilityMustTarget;
 import forge.game.zone.ZoneType;
@@ -852,6 +853,77 @@ public class ChangeZoneAi extends SpellAbilityAi {
     }
 
     /**
+     * moxgate: removes the candidates a ChangeZone may return whose accompanying 'you lose life' rider
+     * (a LoseLife on You anywhere down the SubAbility chain) would reduce the AI to 0 or less. The amount
+     * is computed by AbilityUtils.calculateAmount, so the script's own SVar shape decides what it means
+     * (RememberedLKI$CardManaCost, Targeted$CardManaCost, Targeted$CardPower, a fixed number, ...); a
+     * candidate-dependent amount (the SVar reads Targeted/Remembered) is evaluated with that candidate
+     * standing in as the target / remembered card, restored afterwards. Chains that also gain life are left
+     * alone because the net loss is then not what the rider says.
+     */
+    private static CardCollection dropCandidatesWhoseLifeLossIsLethal(final Player ai, final SpellAbility sa,
+                                                                      final CardCollection list) {
+        if (list.isEmpty() || !ai.canLoseLife()) {
+            return list;
+        }
+        final List<AbilitySub> riders = new ArrayList<>();
+        for (AbilitySub sub = sa.getSubAbility(); sub != null; sub = sub.getSubAbility()) {
+            if (sub.getApi() == ApiType.GainLife) {
+                return list;
+            }
+            if (sub.getApi() == ApiType.LoseLife && "You".equals(sub.getParam("Defined"))) {
+                riders.add(sub);
+            }
+        }
+        if (riders.isEmpty()) {
+            return list;
+        }
+        final int life = ai.getLife();
+        final Card host = sa.getHostCard();
+        boolean perCandidate = false;
+        for (final AbilitySub rider : riders) {
+            final String amount = rider.getParamOrDefault("LifeAmount", "");
+            final String text = rider.getSVar(amount).isEmpty() ? amount : rider.getSVar(amount);
+            perCandidate |= text.contains("Targeted") || text.contains("Remembered");
+        }
+        if (!perCandidate) {
+            return totalLifeLoss(host, riders) >= life ? new CardCollection() : list;
+        }
+        final CardCollection kept = new CardCollection();
+        for (final Card candidate : list) {
+            final TargetChoices savedTargets = sa.getTargets();
+            final boolean wasRemembered = host.isRemembered(candidate);
+            try {
+                if (sa.usesTargeting()) {
+                    final TargetChoices tc = new TargetChoices();
+                    tc.add(candidate);
+                    sa.setTargets(tc);
+                }
+                if (!wasRemembered) {
+                    host.addRemembered(candidate);
+                }
+                if (totalLifeLoss(host, riders) < life) {
+                    kept.add(candidate);
+                }
+            } finally {
+                sa.setTargets(savedTargets);
+                if (!wasRemembered) {
+                    host.removeRemembered(candidate);
+                }
+            }
+        }
+        return kept;
+    }
+
+    private static int totalLifeLoss(final Card host, final List<AbilitySub> riders) {
+        int total = 0;
+        for (final AbilitySub rider : riders) {
+            total += Math.max(0, AbilityUtils.calculateAmount(host, rider.getParamOrDefault("LifeAmount", ""), rider));
+        }
+        return total;
+    }
+
+    /**
      * <p>
      * changeKnownPreferredTarget.
      * </p>
@@ -1132,6 +1204,19 @@ public class ChangeZoneAi extends SpellAbilityAi {
             CardCollection newList = CardLists.getValidCards(list, "Card.attacking,Card.blocking", null, null, null);
             if (!newList.isEmpty() || !sa.isTrigger()) {
                 list = newList;
+            }
+        }
+
+        // moxgate: a ChangeZone that returns a chosen card and then makes the AI lose life (Reanimate,
+        // Death, Phyrexian Delver, Queen's Bay Paladin: 'You lose life equal to its mana value').
+        // The script gives the AI no hint, so it cast Reanimate on a 6-MV creature at 6 life and died.
+        // Evaluate the LoseLife riders per candidate with the engine's own amount calculation and
+        // drop candidates that would kill the AI. Non-mandatory only: a forced trigger must still resolve.
+        if (!mandatory) {
+            list = dropCandidatesWhoseLifeLossIsLethal(ai, sa, list);
+            // moxgate 0152: nor one whose controller is given a better creature back (Reduce to Memory, Secure the Scene)
+            if (origin.contains(ZoneType.Battlefield)) {
+                list = GiftToTargetedController.dropTargetsOutweighedByGift(ai, sa, list);
             }
         }
 
@@ -1513,8 +1598,13 @@ public class ChangeZoneAi extends SpellAbilityAi {
         List<String> keyCards = player.getRegisteredPlayer().getDeck().getKeyCards();
         String position = sa.getParamOrDefault("LibraryPosition", null);
         // Focus on the keycards I don't already have access to
-        if (destination.equals(ZoneType.Battlefield) || destination.equals(ZoneType.Hand) ||
-                (destination.equals(ZoneType.Library) && "0".equals(position))) {
+        // destination is NULLABLE here: a hidden-origin ChangeZone with no Destination$ param
+        // (a reveal-only ability, e.g. Turtles Forever) legitimately has none, and
+        // ChangeZoneEffect already treats that as "nothing moves" on the resolver side. This
+        // pass dereferenced it and killed the AI's whole turn with an NPE. Null simply skips
+        // the keycard preference, matching the null-safe style used elsewhere in this class.
+        if (destination != null && (destination.equals(ZoneType.Battlefield) || destination.equals(ZoneType.Hand) ||
+                (destination.equals(ZoneType.Library) && "0".equals(position)))) {
             for (Card c : player.getCardsIn(ZoneType.Hand, ZoneType.Battlefield)) {
                 keyCards.remove(c.getName());
             }
@@ -1788,8 +1878,34 @@ public class ChangeZoneAi extends SpellAbilityAi {
 
         if (!listToSac.isEmpty() && !listToRet.isEmpty()) {
             Card worstSac = listToSac.getFirst();
-            Card bestRet = listToRet.getFirst();
 
+            // Moxgate: commit X for an energy-X sac-and-return (Chthonian Nightmare:
+            // Cost$ PayEnergy<X> ... ValidTgts$ Creature.YouCtrl+cmcEQX, SVar:X:Count$xPaid).
+            // This AILogic branch returns straight out of checkApiLogic and never reaches the X
+            // reconciliation hiddenOriginCanPlayAI performs, so X was never set: the ability paid 0
+            // energy, the chosen target (CMC not 0) failed cmcEQX at resolution and fizzled AFTER
+            // the sacrifice was already paid, and the AI saw the same "good trade" next turn and
+            // repeated it forever (br-20260906-changezone-ai-null-and-loop, the loop half). Pick the
+            // best creature whose CMC the AI can actually pay in energy, commit that X, or decline.
+            // Cards without that X (Recurring Nightmare, Veko) read getSVar("X") as "" and keep the
+            // unchanged branch below byte for byte.
+            if (sa.getSVar("X").equals("Count$xPaid")) {
+                for (Card candidate : listToRet) {
+                    int cmc = candidate.getCMC();
+                    if (cmc > worstSac.getCMC()
+                            && ai.canPayEnergy(cmc)
+                            && ComputerUtilCard.evaluateCreature(candidate) > ComputerUtilCard.evaluateCreature(worstSac)) {
+                        sa.resetTargets();
+                        sa.getTargets().add(candidate);
+                        sa.setXManaCostPaid(cmc);
+                        source.setSVar("AIPreferenceOverride", "Creature.cmcEQ" + worstSac.getCMC());
+                        return new AiAbilityDecision(100, AiPlayDecision.WillPlay);
+                    }
+                }
+                return new AiAbilityDecision(0, AiPlayDecision.TargetingFailed);
+            }
+
+            Card bestRet = listToRet.getFirst();
             if (bestRet.getCMC() > worstSac.getCMC()
                     && ComputerUtilCard.evaluateCreature(bestRet) > ComputerUtilCard.evaluateCreature(worstSac)) {
                 sa.resetTargets();
