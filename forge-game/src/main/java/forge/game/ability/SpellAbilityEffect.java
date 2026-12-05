@@ -779,7 +779,9 @@ public abstract class SpellAbilityEffect {
         final Combat combat = game.getCombat();
 
         // CR 506.3b
-        if (sa.hasParam(attackingParam) && combat.getAttackingPlayer().sharesTeamWith(c.getController())) {
+        // moxgate 2HG stage 2: our flag-driven attacking heads (Combat.getAttackingPlayers) OR upstream's variant-keyed team test
+        if (sa.hasParam(attackingParam) && (combat.getAttackingPlayers().contains(c.getController())
+                || combat.getAttackingPlayer().sharesTeamWith(c.getController()))) {
             String attacking = sa.getParam(attackingParam);
 
             GameEntity defender = null;
@@ -808,7 +810,14 @@ public abstract class SpellAbilityEffect {
         }
         if (sa.hasParam(blockingParam)) {
             final Card attacker = Iterables.getFirst(AbilityUtils.getDefinedCards(host, sa.getParam(blockingParam), sa), null);
-            if (attacker != null && combat.getDefenderPlayerByAttacker(attacker).equals(c.getController())) {
+            // moxgate: getDefenderPlayerByAttacker returns null whenever the named card is not
+            // actually attacking (getBandOfAttacker misses) or is attacking a battle with no
+            // protecting player. getDefinedCards can name ANY card, so this must not assume it
+            // attacks. Receiver flipped rather than adding a branch: GameEntity.equals is final and
+            // opens with an explicit `o == null -> false`, so equals(null) is false, which is the
+            // answer this condition wants. (It is id-based, NOT identity-based -- do not carry an
+            // "identity equals" assumption from here into other card/player comparisons.)
+            if (attacker != null && c.getController().equals(combat.getDefenderPlayerByAttacker(attacker))) {
                 final boolean wasBlocked = combat.isBlocked(attacker);
                 combat.addBlocker(attacker, c);
                 combat.orderAttackersForDamageAssignment(c);
@@ -1090,6 +1099,24 @@ public abstract class SpellAbilityEffect {
         return activator.getController().chooseSingleEntityForEffect(options, sa, Localizer.getInstance().getMessage("lblChoosePlayer"), null);
     }
 
+    /**
+     * moxgate 0023: true when {@code cause} is (a sub-ability of) {@code source}'s own "as it enters" replacement
+     * (ETBReplacement / {@code Event$ Moved | Destination$ Battlefield | ValidCard$ Card.Self}).
+     */
+    public static boolean isOwnEntersReplacement(final SpellAbility cause, final Card source) {
+        if (cause == null || source == null || !cause.isReplacementAbility()) {
+            return false;
+        }
+        final forge.game.replacement.ReplacementEffect re = cause.getReplacementEffect();
+        if (re == null || !forge.game.replacement.ReplacementType.Moved.equals(re.getMode())
+                || !"Battlefield".equals(re.getParam("Destination"))) {
+            return false;
+        }
+        final String valid = re.getParam("ValidCard");
+        final Card host = re.getHostCard();
+        return valid != null && valid.startsWith("Card.Self") && host != null && host.getId() == source.getId();
+    }
+
     public static void handleExiledWith(final Iterable<Card> movedCards, final SpellAbility cause) {
         for (Card c : movedCards) {
             handleExiledWith(c, cause);
@@ -1112,7 +1139,11 @@ public abstract class SpellAbilityEffect {
             exilingSource = exilingSource.getGame().getCardState(exilingSource);
         }
         // avoid storing this on "inactive" cards
-        if (exilingSource.isImmutable() || exilingSource.isInPlay() || exilingSource.isInZone(ZoneType.Stack) || exilingSource.isInZone(ZoneType.Command)) {
+        // moxgate 0023: except the card's OWN "as it enters" replacement. The card is still in the zone it enters from
+        // (graveyard, hand, library, exile: Reanimate, Shallow Grave, Show and Tell) while that replacement runs, and the
+        // exile it makes is the card's linked ability (CR 607.2a), so it must be stored or Sutured Ghoul reads 0 toughness.
+        if (exilingSource.isImmutable() || exilingSource.isInPlay() || exilingSource.isInZone(ZoneType.Stack) || exilingSource.isInZone(ZoneType.Command)
+                || isOwnEntersReplacement(cause, exilingSource)) {
             // make sure it gets updated
             exilingSource.removeExiledCard(movedCard);
             exilingSource.addExiledCard(movedCard);

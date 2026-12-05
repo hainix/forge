@@ -21,6 +21,7 @@ import com.google.common.collect.Lists;
 import forge.card.mana.ManaCost;
 import forge.game.Game;
 import forge.game.GameEntity;
+import forge.game.RefusalReasonSink;
 import forge.game.ability.AbilityKey;
 import forge.game.card.*;
 import forge.game.cost.Cost;
@@ -40,6 +41,7 @@ import forge.util.collect.FCollection;
 import forge.util.collect.FCollectionView;
 import org.apache.commons.lang3.tuple.Pair;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -67,7 +69,13 @@ public class CombatUtil {
         final Game game = playerWhoAttacks.getGame();
         final CardCollection battles = CardLists.filter(game.getCardsIn(ZoneType.Battlefield), CardPredicates.BATTLES);
         for (Card battle : battles) {
-            if (battle.getProtectingPlayer().isOpponentOf(playerWhoAttacks)) {
+            // moxgate: getProtectingPlayer() is null-by-design until something actually protects
+            // the battle (e.g. a restored snapshot that has not yet re-linked it). A battle with
+            // no protecting player is simply not a possible defender for anyone yet -- skip it
+            // rather than throwing, matching the null tolerance this method already has for
+            // getDefenderPlayerByAttacker below.
+            final Player protectingPlayer = battle.getProtectingPlayer();
+            if (protectingPlayer != null && protectingPlayer.isOpponentOf(playerWhoAttacks)) {
                 defenders.add(battle);
             }
         }
@@ -83,10 +91,64 @@ public class CombatUtil {
         final AttackConstraints constraints = combat.getAttackConstraints();
         final int myViolations = constraints.countViolations(combat.getAttackersAndDefenders());
         if (myViolations == -1) {
-            return false;
+            return recordAttackRefusal(constraints, "restriction", combat.getAttackersAndDefenders());
         }
         final Pair<Map<Card, GameEntity>, Integer> bestAttack = constraints.getLegalAttackers();
-        return myViolations <= bestAttack.getRight();
+        return myViolations <= bestAttack.getRight() || recordAttackRefusal(constraints, "requirement", combat.getAttackersAndDefenders());
+    }
+
+    /**
+     * Moxgate (RefusalReasonSink): why a declared attack failed {@link #validateAttackers}. The
+     * primary reason is {@code attackInvalid} (kind restriction = the declaration breaks a limit,
+     * requirement = it leaves a requirement unmet); the statics the constraints were built from
+     * follow: {@code attackRestrict} (an AttackRestrict static that limits how many may attack) and
+     * {@code attackRequirement} (an AttackRequirement static coupling creatures), and per-creature
+     * {@code attackerRestricted}. Always false; records nothing without an open sink.
+     */
+    private static boolean recordAttackRefusal(final AttackConstraints constraints, final String kind,
+            final Map<Card, GameEntity> declared) {
+        if (!RefusalReasonSink.active()) {
+            return false;
+        }
+        RefusalReasonSink.note("attackInvalid", null, null, "kind", kind);
+        final Integer max = constraints.getGlobalRestrictions().getMax();
+        for (final StaticAbility st : constraints.getGlobalRestrictions().getRestrictingStatics()) {
+            RefusalReasonSink.note("attackRestrict", st.getHostCard(), st, "max", String.valueOf(max));
+        }
+        if ("requirement".equals(kind)) {
+            // moxgate 0085: the requirements this declaration leaves unmet and what puts them there: goad (via=goad, the
+            // creature), a MustAttack static (via=mustAttack), a PlayerMustAttack static (via=player); one note per static
+            final java.util.Set<Integer> named = new java.util.HashSet<>();
+            for (final Card c : constraints.getUnmetRequirers(declared)) {
+                if (c.isGoaded()) {
+                    RefusalReasonSink.note("attackRequirement", c, null, "via", "goad");
+                }
+                for (final StaticAbility st : constraints.getRequirements().get(c).getMustAttackStatics()) {
+                    if (named.add(st.getId())) {
+                        RefusalReasonSink.note("attackRequirement", st.getHostCard(), st, "via", "mustAttack", "attacker",
+                                String.valueOf(c.getId()));
+                    }
+                }
+            }
+            for (final StaticAbility st : constraints.getUnmetPlayerRequirements(declared)) {
+                RefusalReasonSink.note("attackRequirement", st.getHostCard(), st, "via", "player");
+            }
+        }
+        final java.util.Set<Integer> seen = new java.util.HashSet<>();
+        for (final Map.Entry<Card, AttackRequirement> en : constraints.getRequirements().entrySet()) {
+            for (final StaticAbility st : en.getValue().getCausesToAttack().values()) {
+                if (seen.add(st.getId())) {
+                    RefusalReasonSink.note("attackRequirement", st.getHostCard(), st, "attacker",
+                            String.valueOf(en.getKey().getId()));
+                }
+            }
+        }
+        for (final Map.Entry<Card, AttackRestriction> en : constraints.getRestrictions().entrySet()) {
+            for (final AttackRestrictionType t : en.getValue().getTypes()) {
+                RefusalReasonSink.note("attackerRestricted", en.getKey(), null, "type", t.name());
+            }
+        }
+        return false;
     }
 
     /**
@@ -131,7 +193,19 @@ public class CombatUtil {
      */
     public static boolean canAttack(final Player p) {
         final CardCollection possibleAttackers = getPossibleAttackers(p);
-        return !possibleAttackers.isEmpty();
+        if (!possibleAttackers.isEmpty()) {
+            return true;
+        }
+        // moxgate 2HG stage 2 (CR 805.10a): the active team attacks as one group, so any head with a creature to send
+        // gives the team a combat to declare
+        if (p.getGame().getRules().isSharedTeamTurns() && p.getTeam() >= 0) {
+            for (final Player mate : p.getTeamMates(false)) {
+                if (!getPossibleAttackers(mate).isEmpty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -199,16 +273,26 @@ public class CombatUtil {
         final Game game = attacker.getGame();
 
         if (attacker.isBattle()) {
-            return false;
+            return RefusalReasonSink.no("cantAttack", attacker, "why", "battle");
         }
 
         // Basic checks (unless is for next turn)
-        if (!forNextTurn &&
-                (!attacker.isCreature()
-                || attacker.isTapped() || attacker.isPhasedOut()
-                || isAttackerSick(attacker, defender)
-                || game.getPhaseHandler().getPhase().isAfter(PhaseType.COMBAT_DECLARE_ATTACKERS))) {
-            return false;
+        if (!forNextTurn) {
+            if (!attacker.isCreature()) {
+                return RefusalReasonSink.no("cantAttack", attacker, "why", "notCreature");
+            }
+            if (attacker.isTapped()) {
+                return RefusalReasonSink.no("cantAttack", attacker, "why", "tapped");
+            }
+            if (attacker.isPhasedOut()) {
+                return RefusalReasonSink.no("cantAttack", attacker, "why", "phasedOut");
+            }
+            if (isAttackerSick(attacker, defender)) {
+                return RefusalReasonSink.no("cantAttack", attacker, "why", "summoningSick");
+            }
+            if (game.getPhaseHandler().getPhase().isAfter(PhaseType.COMBAT_DECLARE_ATTACKERS)) {
+                return RefusalReasonSink.no("cantAttack", attacker, "why", "phase");
+            }
         }
 
         // Goad logic
@@ -221,7 +305,7 @@ public class CombatUtil {
                     if (!ge.equals(defender) && ge instanceof Player && !attacker.isGoadedBy((Player) ge) && canAttack(attacker, ge) && getAttackCost(game, attacker, ge) == null) {
                         // found a player which does not goad that creature
                         // without a cost, which nobody is required to pay (CR 508.1d)
-                        return false;
+                        return RefusalReasonSink.no("cantAttack", attacker, "why", "goaded");
                     }
                 }
             }
@@ -422,13 +506,18 @@ public class CombatUtil {
         }
 
         if (!canBlockMoreCreatures(blocker, combat.getAttackersBlockedBy(blocker))) {
-            return false;
+            return RefusalReasonSink.no("blockedMax", blocker);
         }
 
         CardCollection allOtherBlockers = combat.getAllBlockers();
         allOtherBlockers.remove(blocker);
         final int blockersFromOnePlayer = CardLists.count(allOtherBlockers, CardPredicates.isController(blocker.getController()));
         if (blockersFromOnePlayer >= StaticAbilityBlockRestrict.blockRestrictNum(blocker.getController())) {
+            if (RefusalReasonSink.active()) {
+                final StaticAbility binding = StaticAbilityBlockRestrict.bindingRestrict(blocker.getController());
+                RefusalReasonSink.note("blockLimit", binding == null ? blocker : binding.getHostCard(), binding,
+                        "blockers", String.valueOf(blockersFromOnePlayer));
+            }
             return false;
         }
 
@@ -461,32 +550,42 @@ public class CombatUtil {
      */
     public static boolean canBlock(final Card blocker, final boolean nextTurn) {
         if (blocker == null || !blocker.isCreature()) {
-            return false;
+            return blocker != null && RefusalReasonSink.no("cantBlock", blocker, "why", "notCreature");
         }
 
         if (blocker.isBattle()) {
-            return false;
+            return RefusalReasonSink.no("cantBlock", blocker, "why", "battle");
         }
 
         if (!nextTurn && blocker.isPhasedOut()) {
-            return false;
+            return RefusalReasonSink.no("phasedOut", blocker);
         }
 
         if (!nextTurn && blocker.isTapped() && !StaticAbilityCantAttackBlock.canBlockTapped(blocker)) {
-            return false;
+            return RefusalReasonSink.no("tapped", blocker);
         }
 
         if (blocker.hasKeyword("CARDNAME can't block.") || blocker.hasKeyword("CARDNAME can't attack or block.")) {
-            return false;
+            return RefusalReasonSink.no("cantBlock", blocker, "why", "keyword");
         }
         if (StaticAbilityCantAttackBlock.cantBlock(blocker)) {
             return false;
         }
 
         boolean cantBlockAlone = blocker.hasKeyword("CARDNAME can't attack or block alone.") || blocker.hasKeyword("CARDNAME can't block alone.");
+        if (!cantBlockAlone) {
+            return true; // moxgate: don't build the controller's creature list for a card that can block alone
+        }
 
-        final List<Card> list = blocker.getController().getCreaturesInPlay();
-        return list.size() >= 2 || !cantBlockAlone;
+        final Player ctrl = blocker.getController();
+        final List<Card> list = new ArrayList<>(ctrl.getCreaturesInPlay());
+        if (list.size() < 2 && blocker.getGame().getRules().isSharedTeamTurns() && ctrl.getTeam() >= 0) {
+            // moxgate 2HG stage 3 (CR 805.10d): the defending team has one combined block, so another creature of the team counts
+            for (final Player mate : ctrl.getTeamMates(false)) {
+                list.addAll(mate.getCreaturesInPlay());
+            }
+        }
+        return list.size() >= 2 || RefusalReasonSink.no("cantBlockAlone", blocker);
     }
 
     public static boolean canBlockMoreCreatures(final Card blocker, final CardCollectionView blockedBy) {
@@ -516,14 +615,14 @@ public class CombatUtil {
 
         if (combat != null) {
             if (StaticAbilityCantAttackBlock.getMinMaxBlocker(attacker, defendingPlayer).getRight() == combat.getBlockers(attacker).size()) {
-                return false;
+                return RefusalReasonSink.no("attackerFull", attacker);
             }
 
             // Rule 802.4a: A player can block only creatures attacking him/her or a planeswalker he/she controls
             // CR 805.10d: under shared team turns, creatures attacking any player of their team
             Player attacked = combat.getDefendingPlayerRelatedTo(attacker);
             if (attacked != null && !attacked.sharesTeamWith(defendingPlayer)) {
-                return false;
+                return RefusalReasonSink.no("attacksOther", attacker);
             }
         }
 
@@ -633,6 +732,16 @@ public class CombatUtil {
      * @return a boolean.
      */
     public static String validateBlocks(final Combat combat, final Player defending) {
+        // moxgate: the many canBlock sub-questions below are not refusals of the declaration itself
+        RefusalReasonSink.mute();
+        try {
+            return validateBlocksUnmuted(combat, defending);
+        } finally {
+            RefusalReasonSink.unmute();
+        }
+    }
+
+    private static String validateBlocksUnmuted(final Combat combat, final Player defending) {
         final List<Card> defendersArmy = defending.getCreaturesInPlay();
         final List<Card> attackers = combat.getAttackers();
         final List<Card> blockers = CardLists.filterControlledBy(combat.getAllBlockers(), defending);
@@ -662,12 +771,14 @@ public class CombatUtil {
                     if (potentialBlockers >= additionalBlockers && !blockedSoFar.contains(cardToBeBlocked)
                             && (canBlockMoreCreatures(blocker, blockedSoFar) || freeBlockers.contains(blocker))
                             && combat.isAttacking(cardToBeBlocked) && canBlock(cardToBeBlocked, blocker)) {
+                        RefusalReasonSink.forceNo("mustStillBlock", blocker, "attacker", String.valueOf(cardToBeBlocked.getId()));
                         return TextUtil.concatWithSpace(blocker.toString(), "must still block", TextUtil.addSuffix(cardToBeBlocked.toString(),"."));
                     }
                 }
             }
             // lure effects
             if (mustBlockAnAttacker(blocker, combat, freeBlockers)) {
+                RefusalReasonSink.forceNo("mustBlockAnAttacker", blocker);
                 return TextUtil.concatWithSpace(blocker.toString(), "must block an attacker, but has not been assigned to block", blockers.contains(blocker) ? "the right ones." : "any.");
             }
 
@@ -688,6 +799,7 @@ public class CombatUtil {
                             }
                         }
                         if (must) {
+                            RefusalReasonSink.forceNo("mustBlockEachCombat", blocker);
                             return TextUtil.concatWithSpace(blocker.toString(), "must block each combat but was not assigned to block any attacker now.");
                         }
                     }
@@ -710,11 +822,18 @@ public class CombatUtil {
     /** Checks the restrictions that depend on the other blockers and on the number of blockers per attacker. */
     public static String validateBlockRestrictions(final Combat combat, final Player defending, final List<Card> blockers) {
         // Creatures that aren't allowed to block unless certain restrictions are met.
-        for (final Card blocker : blockers) {
+        // moxgate 2HG stage 3 (CR 805.10d): our flag-driven path (GameRules.sharedTeamTurns). A defending team has ONE combined block
+        // and its heads declare one after the other, so one head's declaration cannot be judged against the group; PhaseHandler
+        // judges the team's whole block afterwards. (Upstream's variant-keyed path returns early in validateBlocks and judges via
+        // validateTeamBlock; the variant is never applied here, so isSharedTeamTurns() is false on that path.)
+        final boolean teamBlock = defending.getGame().getRules().isSharedTeamTurns() && defending.getTeam() >= 0;
+        for (final Card blocker : (teamBlock ? new ArrayList<Card>() : blockers)) {
             boolean cantBlockAlone = blocker.hasKeyword("CARDNAME can't attack or block alone.") || blocker.hasKeyword("CARDNAME can't block alone.");
             if (blockers.size() < 2 && cantBlockAlone) {
+                RefusalReasonSink.forceNo("cantBlockAlone", blocker);
                 return TextUtil.concatWithSpace(blocker.toString(), "can't block alone.");
             } else if (blockers.size() < 3 && blocker.hasKeyword("CARDNAME can't block unless at least two other creatures block.")) {
+                RefusalReasonSink.forceNo("cantBlockUnlessTwoOthers", blocker);
                 return TextUtil.concatWithSpace(blocker.toString(), "can't block unless at least two other creatures block.");
             } else if (blocker.hasKeyword("CARDNAME can't block unless a creature with greater power also blocks.")) {
                 boolean found = false;
@@ -727,6 +846,7 @@ public class CombatUtil {
                     }
                 }
                 if (!found) {
+                    RefusalReasonSink.forceNo("cantBlockUnlessGreaterPower", blocker);
                     return TextUtil.concatWithSpace(blocker.toString(), "can't block unless a creature with greater power also blocks.");
                 }
             }
@@ -745,6 +865,17 @@ public class CombatUtil {
         }
 
         return null;
+    }
+
+    // moxgate: the lure test asks canBlock/canBeBlocked of other attackers; their "false" is not a
+    // refusal of the pair being probed, so a RefusalReasonSink hears nothing from it.
+    private static boolean mustBlockAnAttackerQuiet(final Card blocker, final Combat combat) {
+        RefusalReasonSink.mute();
+        try {
+            return mustBlockAnAttacker(blocker, combat, null);
+        } finally {
+            RefusalReasonSink.unmute();
+        }
     }
 
     // can the blocker block an attacker with a lure effect?
@@ -782,7 +913,11 @@ public class CombatUtil {
                 boolean canBe = true;
                 Player defendingPlayer = combat.getDefenderPlayerByAttacker(attacker);
 
-                if (getMinNumBlockersForAttacker(attacker, defendingPlayer) > 1) {
+                // moxgate: getDefenderPlayerByAttacker is null when the attacker's band resolves
+                // through the combat LKI cache (a band absent from attackedByBands), which the AI's
+                // predicted combats reach routinely. Without a defending player there is no creature
+                // pool to test against, so the requirement simply cannot be established.
+                if (defendingPlayer != null && getMinNumBlockersForAttacker(attacker, defendingPlayer) > 1) {
                     final List<Card> blockers = defendingPlayer.getCreaturesInPlay();
                     canBe = canBeBlocked(attacker, blockers, combat);
                 }
@@ -802,9 +937,14 @@ public class CombatUtil {
                 boolean canBe = true;
                 Player defendingPlayer = combat.getDefenderPlayerByAttacker(attacker);
 
-                if (getMinNumBlockersForAttacker(attacker, defendingPlayer) > 1) {
+                // moxgate: same null defending player as the mustBlock loop above.
+                if (defendingPlayer != null && getMinNumBlockersForAttacker(attacker, defendingPlayer) > 1) {
                     final List<Card> blockers = freeBlockers != null ? new CardCollection(freeBlockers) : defendingPlayer.getCreaturesInPlay();
-                    blockers.remove(blocker);
+                    // moxgate 0023: the creature told to block is itself one of the group the minimum asks for
+                    // (stock took it OUT, so "must block" never reached a menace attacker with two creatures)
+                    if (!blockers.contains(blocker)) {
+                        blockers.add(blocker);
+                    }
                     canBe = canBeBlocked(attacker, blockers, combat);
                 }
                 if (canBe) {
@@ -929,10 +1069,12 @@ public class CombatUtil {
         if (!canBlock(blocker, combat)) {
             return false;
         }
-        if (!canBeBlocked(attacker, combat, blocker.getController())) {
-            return false;
-        }
+        // moxgate: the already-blocking test runs BEFORE canBeBlocked (both are pure and both end in false)
+        // so a creature that already blocks a full attacker is told "already blocking", the actionable truth.
         if (combat != null && combat.isBlocking(blocker, attacker)) { // Can't block if already blocking the attacker
+            return RefusalReasonSink.no("alreadyBlocking", blocker);
+        }
+        if (!canBeBlocked(attacker, combat, blocker.getController())) {
             return false;
         }
 
@@ -967,8 +1109,8 @@ public class CombatUtil {
                 && !(attacker.hasKeyword("CARDNAME must be blocked by two or more creatures if able.") && combat.getBlockers(attacker).size() < 2)
                 && !blocker.getMustBlockCards().contains(attacker)
                 && !mustBeBlockedBy
-                && mustBlockAnAttacker(blocker, combat, null)) {
-            return false;
+                && mustBlockAnAttackerQuiet(blocker, combat)) {
+            return RefusalReasonSink.no("mustBlockOther", blocker);
         }
 
         return canBlock(attacker, blocker);
@@ -1028,7 +1170,7 @@ public class CombatUtil {
         Pair<Integer, Integer> minMaxBlock = StaticAbilityCantAttackBlock.getMinMaxBlocker(attacker, defender);
 
         if (minMaxBlock.getLeft() > amount || minMaxBlock.getRight() < amount) {
-            return false;
+            return RefusalReasonSink.no("blockCount", attacker, "amount", String.valueOf(amount));
         }
 
         return true;
@@ -1036,5 +1178,483 @@ public class CombatUtil {
 
     public static int getMinNumBlockersForAttacker(Card attacker, Player defender) {
         return StaticAbilityCantAttackBlock.getMinMaxBlocker(attacker, defender).getLeft();
+    }
+
+    // ////////////////////////////////////////////////////////////////////////
+    // moxgate: block declaration (CR 509) the way a one-shot web seat needs it
+    // ////////////////////////////////////////////////////////////////////////
+    //
+    // Stock Forge enforces block REQUIREMENTS (CR 509.1c) and the block-COUNT bounds (CR 509.1b) only in
+    // validateBlocks, which the stock GUI's InputBlock loops on: the human is re-asked until the declaration
+    // is legal. A seat that answers once (a web seat can be timed out or gone, so re-asking would hang)
+    // gets the same rules from the entry points below: canBlockForDeclaration (what to OFFER and what to
+    // APPLY), repairBlocks (what the rules make of a declaration that is not legal) and BlockRepair, which
+    // names every fix, the requirement behind it and the card it came from. All of it is engine fact; the
+    // host only words it.
+
+    /** Keyword texts of the single-satisfaction requirements (CR 509.1c): one blocker meets them. */
+    private static final String KW_MUST_BE_BLOCKED = "CARDNAME must be blocked if able.";
+    private static final String KW_MUST_BE_BLOCKED_EXACTLY_ONE = "CARDNAME must be blocked by exactly one creature if able.";
+    private static final String KW_MUST_BE_BLOCKED_TWO_OR_MORE = "CARDNAME must be blocked by two or more creatures if able.";
+    private static final String KW_LURE = "All creatures able to block CARDNAME do so.";
+
+    /**
+     * How many blockers an attacker's single-satisfaction requirement needs before it is met: 0 for an
+     * attacker with none, 1 for "must be blocked if able" and "...by exactly one", 2 for "...by two or
+     * more". {@link #attackerLureSatisfied} is the same test, private.
+     */
+    public static int singleBlockerRequirementMin(final Card atk) {
+        if (atk.hasKeyword(KW_MUST_BE_BLOCKED_TWO_OR_MORE)) {
+            return 2;
+        }
+        if (atk.hasKeyword(KW_MUST_BE_BLOCKED) || atk.hasKeyword(KW_MUST_BE_BLOCKED_EXACTLY_ONE)) {
+            return 1;
+        }
+        return 0;
+    }
+
+    /**
+     * Block legality for a DECLARATION, the one predicate both the offers and the apply loop use.
+     *
+     * <p>The 3-arg {@link #canBlock(Card, Card, Combat)} folds a requirement into a restriction: while an
+     * attacker with "must be blocked if able" has no blocker, every creature that could block it is
+     * forbidden from blocking any OTHER attacker ({@link #mustBlockAnAttacker} reads it as "this creature
+     * must block that one"). That is right for a true lure ("all creatures able to block it do so") and
+     * wrong for a requirement ONE blocker satisfies (CR 509.1c: the maximum number of requirements is
+     * obeyed, and a single blocker on Neyith's target meets it). The stock GUI hides the over-reach
+     * because it is incremental (block the required attacker first and the others unlock); a one-shot
+     * declaration is not.</p>
+     *
+     * <p>So: when the 3-arg check says no, say yes anyway if the blocker passes every requirement-free
+     * check (able, attacker blockable, not already on it, 2-arg legal), is not claimed by a true lure, a
+     * "must be blocked by all" valid, or its own "must block that creature" effect, and an unmet
+     * single-satisfaction requirement is on the table (so that requirement is what said no). The
+     * requirement itself is met afterwards by {@link #repairBlocks}, whatever order the picks arrived in.
+     * Over-claiming is deliberate: a doubtful claim keeps the engine's "no".</p>
+     */
+    public static boolean canBlockForDeclaration(final Card atk, final Card blk, final Combat combat) {
+        if (canBlock(atk, blk, combat)) {
+            return true;
+        }
+        if (!canBlock(blk, combat)
+                || !canBeBlocked(atk, combat, blk.getController())
+                || combat.isBlocking(blk, atk)
+                || !canBlock(atk, blk)) {
+            return false;
+        }
+        for (final Card other : combat.getAttackers()) {
+            if (other == atk) {
+                continue;
+            }
+            final boolean trueLure = other.hasKeyword(KW_LURE) || other.hasStartOfKeyword("MustBeBlockedByAll");
+            if (trueLure && canBeBlocked(other, combat, blk.getController()) && canBlock(other, blk)) {
+                return false;
+            }
+        }
+        for (final Card mustBlock : blk.getMustBlockCards()) {
+            if (mustBlock != atk && combat.isAttacking(mustBlock) && !combat.isBlocking(blk, mustBlock)
+                    && canBlock(mustBlock, blk)) {
+                return false;
+            }
+        }
+        for (final Card other : combat.getAttackers()) {
+            if (other != atk && singleBlockerRequirementMin(other) > 0
+                    && combat.getBlockers(other).size() < singleBlockerRequirementMin(other)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * One thing the rules did to a block declaration: a group of blockers backed out
+     * ({@code forced == false}: the group size broke a block-count bound, CR 509.1b) or a creature made to
+     * block ({@code forced == true}: a requirement the declaration left unmet, CR 509.1c).
+     *
+     * <p>{@code code} is the stable name of the rule: {@code blockCountMin}, {@code blockCountMax}
+     * (backed out); {@code lure}, {@code mustBeBlocked}, {@code mustBeBlockedByExactlyOne},
+     * {@code mustBeBlockedByTwoOrMore}, {@code mustBeBlockedBy}, {@code mustBeBlockedByAll},
+     * {@code mustBlockCard}, {@code blocksEachCombat}, {@code mustBlock} (forced). {@code source} is the
+     * card whose rule it is when the engine knows it (the lure attacker, the card with the block-count
+     * static or Menace, the creature a "must block" effect points at, the host of "blocks each combat if
+     * able"); null when it does not. For a back-out {@code amount} is the offending block count and
+     * {@code bound} the minimum or maximum it broke; both are -1 for a forced block.</p>
+     */
+    public static final class BlockFix {
+        public final boolean forced;
+        public final String code;
+        public final Card attacker;
+        public final List<Card> blockers;
+        public final Card source;
+        public final int amount;
+        public final int bound;
+
+        BlockFix(final boolean forced, final String code, final Card attacker, final List<Card> blockers,
+                 final Card source, final int amount, final int bound) {
+            this.forced = forced;
+            this.code = code;
+            this.attacker = attacker;
+            this.blockers = blockers;
+            this.source = source;
+            this.amount = amount;
+            this.bound = bound;
+        }
+
+        @Override
+        public String toString() {
+            return (forced ? "forced " : "backedOut ") + code + " " + attacker + " <- " + blockers
+                    + (source == null ? "" : " (" + source + ")");
+        }
+    }
+
+    /** Everything {@link #repairBlocks} did, in the order it did it. */
+    public static final class BlockRepair {
+        private final List<BlockFix> fixes = new java.util.ArrayList<>();
+        private final List<String> skipped = new java.util.ArrayList<>();
+
+        public List<BlockFix> fixes() {
+            return Collections.unmodifiableList(fixes);
+        }
+
+        /** The groups backed out, in combat order. */
+        public List<BlockFix> backedOut() {
+            final List<BlockFix> out = new java.util.ArrayList<>();
+            for (final BlockFix f : fixes) {
+                if (!f.forced) {
+                    out.add(f);
+                }
+            }
+            return out;
+        }
+
+        /** The blocks made for the defender, in the order they were made. */
+        public List<BlockFix> forced() {
+            final List<BlockFix> out = new java.util.ArrayList<>();
+            for (final BlockFix f : fixes) {
+                if (f.forced) {
+                    out.add(f);
+                }
+            }
+            return out;
+        }
+
+        /** Per-creature failures the repair skipped (a requirement it could not compute is not enforced). */
+        public List<String> skipped() {
+            return Collections.unmodifiableList(skipped);
+        }
+
+        public boolean isEmpty() {
+            return fixes.isEmpty();
+        }
+    }
+
+    /**
+     * The rules' answer to a one-shot block declaration: back out every group whose size breaks a
+     * block-count bound, then make the blocks the declaration left required. See
+     * {@link #backOutIllegalBlockGroups} and {@link #forceRequiredBlocks}; the combat is modified in place.
+     */
+    public static BlockRepair repairBlocks(final Combat combat, final Player defender) {
+        final BlockRepair out = new BlockRepair();
+        backOutIllegalBlockGroups(combat, out);
+        forceRequiredBlocks(combat, defender, out);
+        return out;
+    }
+
+    /** Convenience: only the count half, as a fresh result. */
+    public static BlockRepair backOutIllegalBlockGroups(final Combat combat) {
+        final BlockRepair out = new BlockRepair();
+        backOutIllegalBlockGroups(combat, out);
+        return out;
+    }
+
+    /**
+     * CR 509.1b + the {@code MinMaxBlocker} statics. The pairwise {@code canBlock} is blind to the size of
+     * the group, so a defender could put exactly one creature in front of a menace attacker. Backs the
+     * WHOLE group out for any attacker whose declared blocker count is illegal (unblocked is always a legal
+     * outcome; peeling one blocker at a time can land on another illegal count and has no principled pick).
+     * An attacker with ZERO blockers is not a group and never visited.
+     */
+    public static void backOutIllegalBlockGroups(final Combat combat, final BlockRepair out) {
+        if (combat == null) {
+            return;
+        }
+        for (final Card atk : new java.util.ArrayList<>(combat.getAttackers())) {
+            final List<Card> group = new java.util.ArrayList<>(combat.getBlockers(atk));
+            if (group.isEmpty()) {
+                continue;
+            }
+            try (RefusalReasonSink.Sink sink = RefusalReasonSink.open()) {
+                if (canAttackerBeBlockedWithAmount(atk, group.size(), combat)) {
+                    continue;
+                }
+                final boolean tooFew = group.size() < getMinNumBlockersForAttacker(atk, combat.getDefenderPlayerByAttacker(atk));
+                Card source = atk;
+                int bound = -1;
+                // The effective bound is the last rule that set it (Menace first, then each static in order).
+                for (final RefusalReasonSink.Reason r : sink.all()) {
+                    if (!r.info) {
+                        continue;
+                    }
+                    final boolean menace = "menace".equals(r.code);
+                    if (tooFew ? (menace || "minBlockers".equals(r.code)) : "maxBlockers".equals(r.code)) {
+                        final Card c = r.sourceCardId < 0 ? null : atk.getGame().findById(r.sourceCardId);
+                        source = c == null ? atk : c;
+                        final String v = r.param(tooFew ? "min" : "max");
+                        bound = menace ? 2 : v == null ? -1 : Integer.parseInt(v);
+                    }
+                }
+                for (final Card blk : group) {
+                    combat.removeBlockAssignment(atk, blk);
+                }
+                out.fixes.add(new BlockFix(false, tooFew ? "blockCountMin" : "blockCountMax", atk, group, source,
+                        group.size(), bound));
+            } catch (final RuntimeException e) {
+                out.skipped.add("backOut " + atk + ": " + e);
+            }
+        }
+    }
+
+    /**
+     * Force-assign the blocks the RULES REQUIRE but the seat did not declare (CR 509.1c): a lure's "all
+     * creatures able to block it do so", a creature's "blocks each combat if able", a "must block that
+     * creature" effect. Mirrors {@code AiBlockController.makeRequiredBlocks} (same predicate pair, same "first
+     * attacker this creature can legally block"), then tops up every single-satisfaction requirement the
+     * declaration still leaves unmet ({@link #singleBlockerRequirementMin}). Never creates an illegal block
+     * COUNT: each candidate is pre-checked against {@link #canAttackerBeBlockedWithAmount}; where a
+     * requirement and a count rule cannot both hold the count rule wins and the requirement goes unmet
+     * ("if able").
+     *
+     * <p>Forced rather than rejected because the seat cannot be re-asked; forcing is what the AI already
+     * does and what the rules require, and it terminates.</p>
+     */
+    public static void forceRequiredBlocks(final Combat combat, final Player defender, final BlockRepair out) {
+        if (combat == null || defender == null) {
+            return;
+        }
+        final List<Card> candidates = new java.util.ArrayList<>(defender.getCreaturesInPlay());
+        for (final Card blocker : candidates) {
+            try {
+                // Already blocking something: the restriction half of a lure is enforced by the 3-arg
+                // canBlock, so it cannot be blocking the wrong attacker.
+                if (!combat.getAttackersBlockedBy(blocker).isEmpty()) {
+                    continue;
+                }
+                if (!isRequiredToBlock(blocker, combat)) {
+                    continue;
+                }
+                for (final Card atk : new java.util.ArrayList<>(combat.getAttackers())) {
+                    if (!canBlock(atk, blocker, combat)) {
+                        continue;
+                    }
+                    final List<Card> group = requiredGroup(atk, blocker, combat, candidates);
+                    if (group.isEmpty()) {
+                        continue;
+                    }
+                    // moxgate 0023: below the group minimum (menace, "three or more") every creature is
+                    // added until it is met, past it only the ones still required once the others joined
+                    final int min = getMinNumBlockersForAttacker(atk, combat.getDefenderPlayerByAttacker(atk));
+                    for (final Card member : group) {
+                        if (combat.getBlockers(atk).size() >= min && !isRequiredToBlock(member, combat)) {
+                            continue;
+                        }
+                        final BlockFix why = requirementBehind(atk, member, combat);
+                        combat.addBlocker(atk, member);
+                        out.fixes.add(why);
+                    }
+                    break;
+                }
+            } catch (final RuntimeException e) {
+                out.skipped.add("force " + blocker + ": " + e);
+            }
+        }
+        topUpSingleBlockerRequirements(combat, candidates, out);
+    }
+
+    /** A requirement is on {@code blocker} now: a lure or "must block that creature", or "blocks each combat if able". */
+    private static boolean isRequiredToBlock(final Card blocker, final Combat combat) {
+        return mustBlockAnAttacker(blocker, combat, null) || StaticAbilityMustBlock.blocksEachCombatSource(blocker) != null;
+    }
+
+    /**
+     * moxgate 0023: who goes onto {@code atk} with {@code blocker} (first in the list), or nobody. The count
+     * bounds judge the GROUP the requirement makes, never its first creature: stock asked "is a group of one
+     * legal?", which a menace / "three or more" attacker refuses, so a lure on it forced nothing. Empty when
+     * the attacker is already at its maximum, or when the creatures required to block it cannot reach its
+     * minimum (the count rule wins, "if able").
+     */
+    private static List<Card> requiredGroup(final Card atk, final Card blocker, final Combat combat,
+                                            final List<Card> candidates) {
+        final Pair<Integer, Integer> bounds =
+                StaticAbilityCantAttackBlock.getMinMaxBlocker(atk, combat.getDefenderPlayerByAttacker(atk));
+        final int have = combat.getBlockers(atk).size();
+        final List<Card> group = new java.util.ArrayList<>();
+        final int cap = blockCap(atk, bounds);
+        if (have >= cap || bounds.getLeft() > cap) {
+            return group;
+        }
+        group.add(blocker);
+        if (bounds.getLeft() > 1) {
+            for (final Card c : candidates) {
+                if (c != blocker && combat.getAttackersBlockedBy(c).isEmpty() && canBlock(atk, c, combat)
+                        && isRequiredToBlock(c, combat)) {
+                    group.add(c);
+                }
+            }
+            if (have + group.size() < bounds.getLeft()) {
+                group.clear();
+            }
+        }
+        return group;
+    }
+
+    /** The most blockers {@code atk} may be given: its printed maximum, or one for "must be blocked by exactly one creature". */
+    private static int blockCap(final Card atk, final Pair<Integer, Integer> bounds) {
+        return atk.hasKeyword(KW_MUST_BE_BLOCKED_EXACTLY_ONE) ? Math.min(1, bounds.getRight()) : bounds.getRight();
+    }
+
+    /** Convenience: only the requirement half, as a fresh result. */
+    public static BlockRepair forceRequiredBlocks(final Combat combat, final Player defender) {
+        final BlockRepair out = new BlockRepair();
+        forceRequiredBlocks(combat, defender, out);
+        return out;
+    }
+
+    /** The "forced" fix for {@code blocker} onto {@code atk}, naming the requirement that makes it (read before the block is made). */
+    private static BlockFix requirementBehind(final Card atk, final Card blocker, final Combat combat) {
+        String code = lureCode(atk, blocker, combat.getBlockers(atk));
+        Card source = atk;
+        if (code == null) {
+            final StaticAbility each = StaticAbilityMustBlock.blocksEachCombatSource(blocker);
+            if (blocker.getMustBlockCards().contains(atk)) {
+                code = "mustBlockCard";
+            } else if (each != null) {
+                code = "blocksEachCombat";
+                source = each.getHostCard();
+            } else {
+                code = "mustBlock";
+                source = null;
+            }
+        }
+        return new BlockFix(true, code, atk, Collections.singletonList(blocker), source, -1, -1);
+    }
+
+    /** The stable code of the lure-type requirement {@code attacker} puts on {@code blocker} now, or null. Mirrors {@link #attackerLureSatisfied}. */
+    private static String lureCode(final Card attacker, final Card blocker, final CardCollection blockers) {
+        if (attacker.hasStartOfKeyword(KW_LURE)) {
+            return "lure";
+        }
+        if (attacker.hasStartOfKeyword(KW_MUST_BE_BLOCKED) && blockers.isEmpty()) {
+            return "mustBeBlocked";
+        }
+        if (attacker.hasStartOfKeyword(KW_MUST_BE_BLOCKED_EXACTLY_ONE) && blockers.size() != 1) {
+            return "mustBeBlockedByExactlyOne";
+        }
+        if (attacker.hasStartOfKeyword(KW_MUST_BE_BLOCKED_TWO_OR_MORE) && blockers.size() < 2) {
+            return "mustBeBlockedByTwoOrMore";
+        }
+        for (final KeywordInterface inst : attacker.getKeywords()) {
+            final String keyword = inst.getOriginal();
+            if (keyword.startsWith("MustBeBlockedBy ")) {
+                final String valid = keyword.substring("MustBeBlockedBy ".length());
+                if (blocker.isValid(valid, null, null, null)
+                        && CardLists.getValidCardCount(blockers, valid, null, null, null) == 0) {
+                    return "mustBeBlockedBy";
+                }
+            }
+            if (keyword.startsWith("MustBeBlockedByAll")) {
+                final String valid = keyword.split(":")[1];
+                if (blocker.isValid(valid, null, null, null)) {
+                    return "mustBeBlockedByAll";
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Meet every single-satisfaction requirement the declaration still leaves unmet, after the idle-creature
+     * pass: the case where EVERY creature able to block the required attacker was committed to another one.
+     * One committed creature is MOVED (or, with spare block capacity, ADDED) to the required attacker: CR
+     * 509.1c obeys the maximum number of requirements, and the move breaks none (a creature is only taken off
+     * an attacker that keeps its own requirement and a legal group size). Deterministic: attackers and
+     * creatures in combat order. "Exactly one" is only ever topped up to one, never trimmed.
+     */
+    private static void topUpSingleBlockerRequirements(final Combat combat, final List<Card> creatures,
+                                                       final BlockRepair out) {
+        for (final Card atk : new java.util.ArrayList<>(combat.getAttackers())) {
+            try {
+                // moxgate 0023: the smallest group that meets the requirement AND the block-count bounds
+                // (a menace / "three or more" attacker needs its minimum, not one blocker); when the two
+                // cannot both hold, or the creatures to make the group are not there, the count rule wins
+                final int need = singleBlockerRequirementMin(atk);
+                if (need == 0) {
+                    continue;
+                }
+                final Pair<Integer, Integer> bounds =
+                        StaticAbilityCantAttackBlock.getMinMaxBlocker(atk, combat.getDefenderPlayerByAttacker(atk));
+                final int target = Math.max(need, bounds.getLeft());
+                if (combat.getBlockers(atk).size() >= target) {
+                    continue;
+                }
+                int supply = combat.getBlockers(atk).size();
+                for (final Card c : creatures) {
+                    if (canMoveOnto(c, atk, combat)) {
+                        supply++;
+                    }
+                }
+                if (target > blockCap(atk, bounds) || supply < target) {
+                    continue;
+                }
+                final String code = atk.hasKeyword(KW_MUST_BE_BLOCKED_TWO_OR_MORE) ? "mustBeBlockedByTwoOrMore"
+                        : atk.hasKeyword(KW_MUST_BE_BLOCKED_EXACTLY_ONE) ? "mustBeBlockedByExactlyOne" : "mustBeBlocked";
+                while (combat.getBlockers(atk).size() < target) {
+                    final Card mover = pickBlockerToMove(atk, combat, creatures);
+                    if (mover == null) {
+                        break; // nobody left who can: the requirement is "if able"
+                    }
+                    final CardCollectionView from = combat.getAttackersBlockedBy(mover);
+                    if (!from.isEmpty() && !canBlockMoreCreatures(mover, from)) {
+                        combat.removeBlockAssignment(from.getFirst(), mover);
+                    }
+                    combat.addBlocker(atk, mover);
+                    out.fixes.add(new BlockFix(true, code, atk, Collections.singletonList(mover), atk, -1, -1));
+                }
+            } catch (final RuntimeException e) {
+                out.skipped.add("topUp " + atk + ": " + e);
+            }
+        }
+    }
+
+    /** A creature that can legally block {@code atk} and can be taken from where it stands without breaking another requirement, or null. */
+    private static Card pickBlockerToMove(final Card atk, final Combat combat, final List<Card> creatures) {
+        for (final Card c : creatures) {
+            if (canMoveOnto(c, atk, combat)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    /** Can {@code c} be put on {@code atk} now, taken from where it stands without breaking another requirement? */
+    private static boolean canMoveOnto(final Card c, final Card atk, final Combat combat) {
+        if (combat.isBlocking(c, atk) || !canBlock(atk, c)
+                || !canBeBlocked(atk, combat, c.getController())) {
+            return false;
+        }
+        final CardCollectionView from = combat.getAttackersBlockedBy(c);
+        if (from.isEmpty()) {
+            return canBlock(c, combat);
+        }
+        if (canBlockMoreCreatures(c, from)) {
+            return true; // spare capacity: it can take the extra assignment as well
+        }
+        if (from.size() != 1) {
+            return false;
+        }
+        final Card y = from.getFirst();
+        final int left = combat.getBlockers(y).size() - 1;
+        // would leave Y short of its own requirement, or at an illegal size
+        return left >= singleBlockerRequirementMin(y)
+                && (left <= 0 || canAttackerBeBlockedWithAmount(y, left, combat));
     }
 }
