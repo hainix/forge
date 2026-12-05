@@ -127,6 +127,12 @@ public class Player extends GameEntity implements Comparable<Player> {
     private List<Card> discardedThisTurn = new ArrayList<>();
     private List<Card> sacrificedThisTurn = new ArrayList<>();
     private List<Card> playedLandsThisTurn = new ArrayList<>();
+    // moxgate 0041: per-turn copy budgets behind the three lists above (forge.game.TurnHistory, patch 0030). One entry per
+    // event stays, so every count is exact; the copy behind an entry is shared once one card has made
+    // TurnHistory.COPIES_PER_KEY of them this turn (2026-11-26 r1: a loop made one copy per event).
+    private final TurnHistory<Card> discardedHistory = new TurnHistory<>();
+    private final TurnHistory<Card> sacrificedHistory = new TurnHistory<>();
+    private final TurnHistory<Card> playedLandsHistory = new TurnHistory<>();
 
     private int simultaneousDamage = 0;
 
@@ -355,7 +361,7 @@ public class Player extends GameEntity implements Comparable<Player> {
         int total = 0;
         for (final Player opponent : getOpponents()) {
             if (!counted.contains(opponent)) {
-                counted.addAll(opponent.getSharedTeam());
+                counted.addAll(opponent.getSharedFateTeam());
                 total += opponent.getPoisonCounters();
             }
         }
@@ -409,6 +415,11 @@ public class Player extends GameEntity implements Comparable<Player> {
     }
 
     public boolean isOpponentOf(Player other) {
+        // moxgate 0041 treachery (907.5d): two players whose FACE-UP identities are on one team are not opponents; a face-down player
+        // is everyone's opponent. The teams are hidden roles and never the engine's team numbers.
+        if (game.getRules().isTreachery() && forge.game.IdentityRules.areFaceUpTeammates(this, other)) {
+            return false;
+        }
         return other != this && other != null && (other.teamNumber < 0 || other.teamNumber != teamNumber);
     }
     public boolean isOpponentOf(String other) {
@@ -426,9 +437,10 @@ public class Player extends GameEntity implements Comparable<Player> {
         // CR 119.5
         boolean change = false;
         if (life > newLife) {
-            change = loseLife(life - newLife, false, false, sa) > 0;
+            // moxgate patch 0041 (br-20261101-o671dn): the difference can pass Integer.MAX_VALUE
+            change = loseLife(Aggregates.saturate((long) life - newLife), false, false, sa) > 0;
         } else if (newLife > life) {
-            change = gainLife(newLife - life, sa == null ? null : sa.getHostCard(), sa);
+            change = gainLife(Aggregates.saturate((long) newLife - life), sa == null ? null : sa.getHostCard(), sa);
         }
         return change;
     }
@@ -436,17 +448,56 @@ public class Player extends GameEntity implements Comparable<Player> {
     public final int getStartingLife() {
         return startingLife;
     }
+
+    /**
+     * moxgate patch 0041: writes {@code startingLife} ONLY. {@link #setStartingLife} also moves {@code life}, which a
+     * snapshot restore has already placed; this puts the starting total back without touching it.
+     */
+    public final void restoreStartingLife(final int startLife) {
+        startingLife = startLife;
+    }
     public final void setStartingLife(final int startLife) {
         //Should only be called from newGame().
         startingLife = startLife;
-        life = startLife;
+        writeLife(startLife);
+    }
+
+    /**
+     * moxgate patch 0041: the one place {@code life} is written after setup. Exactly {@code life = v; view.updateLife(this)};
+     * a giant's team mirror is upstream's {@link #shareLifeWithTeam()} in gainLife / loseLife (the host seats both heads on the
+     * same team total, so setup needs no mirror).
+     */
+    private void writeLife(final int v) {
+        life = v;
         view.updateLife(this);
     }
 
-    /** The number of cards in this player's main deck (not counting Commander/Sideboard/etc.) at game start. */
+    /**
+     * The number of cards in this player's starting DECK: the main deck plus the Commander section (a commander is
+     * part of the deck, CR 903.5a; every card that reads this says "starting deck": Whtz, the Bibliophile,
+     * Nylea's Oracle). Sideboard and the variant decks (schemes, planes, attractions) are not the deck.
+     * moxgate: a resumed game seats an empty placeholder deck, so {@link #setStartingLibrarySize} carries the live
+     * game's count across the restore.
+     */
     public final int getStartingLibrarySize() {
-        return getRegisteredPlayer().getDeck().getMain().countAll();
+        if (startingLibrarySizeOverride >= 0) {
+            return startingLibrarySizeOverride;
+        }
+        final forge.deck.Deck deck = getRegisteredPlayer().getDeck();
+        int size = deck.getMain().countAll();
+        if (deck.has(forge.deck.DeckSection.Commander)) {
+            size += deck.get(forge.deck.DeckSection.Commander).countAll();
+        }
+        return size;
     }
+
+    /** moxgate: restore-only. Pins the starting deck size when the registered deck is a placeholder (a resumed game). */
+    public final void setStartingLibrarySize(final int size) {
+        startingLibrarySizeOverride = size;
+    }
+
+    /** -1: derive it from the registered deck (a live game); otherwise the size a snapshot restore carried over. */
+    private int startingLibrarySizeOverride = -1;
 
     public final int getLife() {
         return life;
@@ -481,11 +532,11 @@ public class Player extends GameEntity implements Comparable<Player> {
         }
 
         int oldLife = life;
-        life += lifeGain;
-        view.updateLife(this);
+        // moxgate patch 0041 (br-20261101-o671dn): life and the per-turn tallies saturate, never wrap
+        writeLife(Aggregates.addSaturated(life, lifeGain));
         shareLifeWithTeam();
         boolean firstGain = lifeGainedTimesThisTurn == 0;
-        lifeGainedThisTurn += lifeGain;
+        lifeGainedThisTurn = Aggregates.addSaturated(lifeGainedThisTurn, lifeGain);
         lifeGainedTimesThisTurn++;
 
         // team mates need to be notified about life gained
@@ -506,7 +557,10 @@ public class Player extends GameEntity implements Comparable<Player> {
 
     // CR 810.9: one player gains or loses the life, and the result applies to the team's shared total
     private void shareLifeWithTeam() {
-        for (final Player p : getSharedTeam()) {
+        if (!game.getRules().isSharedTeamFate()) {
+            return; // moxgate 0041: no giant, no mirror (and no collection built on every life change)
+        }
+        for (final Player p : getSharedFateTeam()) {
             if (p != this) {
                 final int old = p.life;
                 p.life = life;
@@ -518,7 +572,7 @@ public class Player extends GameEntity implements Comparable<Player> {
 
     public final boolean canGainLife() {
         // CR 810.9g, 810.9h, 810.10c: an effect that stops a player gaining or losing life, or getting poison counters, covers the shared team
-        return isInGame() && !getSharedTeam().anyMatch(StaticAbilityCantGainLosePayLife::anyCantGainLife);
+        return isInGame() && !anyOnFateTeam(StaticAbilityCantGainLosePayLife::anyCantGainLife);
     }
 
     public final int loseLife(int toLose, final boolean damage, final boolean manaBurn, final SpellAbility cause) {
@@ -553,8 +607,7 @@ public class Player extends GameEntity implements Comparable<Player> {
             return 0;
         }
 
-        life -= toLose;
-        view.updateLife(this);
+        writeLife(Aggregates.addSaturated(life, -toLose)); // moxgate patch 0041: saturate (toLose > 0 here)
         shareLifeWithTeam();
         if (manaBurn) {
             game.fireEvent(new GameEventManaBurn(PlayerView.get(this), true, toLose));
@@ -563,9 +616,9 @@ public class Player extends GameEntity implements Comparable<Player> {
         }
 
         boolean firstLost = lifeLostThisTurn == 0;
-        lifeLostThisTurn += toLose;
-        // a chain of triggers that costs life ends by itself
-        game.getStack().clearTriggerRepeats();
+        lifeLostThisTurn = Aggregates.addSaturated(lifeLostThisTurn, toLose);
+        // moxgate patch 0030/0041: upstream 2.0.16 (5c9511d1d1) clears MagicStack's mandatory-trigger repeat count here on
+        // ANY life loss; that is deliberately not done (a gain-2-lose-1 loop would never reach the cap): see MagicStack's progress rule
 
         final Map<AbilityKey, Object> runParams = AbilityKey.mapFromPlayer(this);
         runParams.put(AbilityKey.LifeAmount, toLose);
@@ -577,7 +630,7 @@ public class Player extends GameEntity implements Comparable<Player> {
     }
 
     public final boolean canLoseLife() {
-        return isInGame() && !getSharedTeam().anyMatch(StaticAbilityCantGainLosePayLife::anyCantLoseLife);
+        return isInGame() && !anyOnFateTeam(StaticAbilityCantGainLosePayLife::anyCantLoseLife);
     }
 
     public final boolean canPayLife(final int lifePayment, final boolean effect, SpellAbility cause) {
@@ -585,7 +638,7 @@ public class Player extends GameEntity implements Comparable<Player> {
             return false;
         }
         return lifePayment <= 0 || !StaticAbilityCantGainLosePayLife.anyCantPayLife(this, effect, cause)
-                && !getSharedTeam().anyMatch(p -> p != this && StaticAbilityCantGainLosePayLife.anyCantLoseLife(p));
+                && !anyOnFateTeam(p -> p != this && StaticAbilityCantGainLosePayLife.anyCantLoseLife(p));
     }
 
     public final boolean payLife(final int lifePayment, final SpellAbility cause, final boolean effect) {
@@ -619,6 +672,10 @@ public class Player extends GameEntity implements Comparable<Player> {
         }
 
         final int lost = loseLife(lifePayment, false, false, cause);
+        if (lost > 0) {
+            // Moxgate: tell the bus this loss was a cost payment (loseLife's own event has no cause).
+            game.fireEvent(new GameEventPlayerPaidLife(this, lost, cause.getHostCard()));
+        }
         cause.setPaidLife(lifePayment);
 
         final Map<AbilityKey, Object> runParams = AbilityKey.mapFromPlayer(this);
@@ -700,7 +757,9 @@ public class Player extends GameEntity implements Comparable<Player> {
         }
         else {
             // rule 118.2. Damage dealt to a player normally causes that player to lose that much life.
-            simultaneousDamage += amount;
+            // moxgate patch 0041 (br-20261101-o671dn): SATURATE. A billion-damage combat summed past
+            // Integer.MAX_VALUE, wrapped negative, and loseLife(<= 0) lost the player no life at all.
+            simultaneousDamage = Aggregates.addSaturated(simultaneousDamage, amount);
         }
 
         if (isCombat) {
@@ -711,6 +770,7 @@ public class Player extends GameEntity implements Comparable<Player> {
             addPoisonCounters(poisonCounters, source.getController(), counterTable);
         }
 
+        Card commanderHit = null; // moxgate (Forge Truth E4): the commander whose tally this hit raised
         //Oathbreaker, Tiny Leaders, and Brawl ignore commander damage rule
         if (source.isCommander() && isCombat
                 && !this.getGame().getRules().hasAppliedVariant(GameType.Oathbreaker)
@@ -719,6 +779,7 @@ public class Player extends GameEntity implements Comparable<Player> {
             // In case that commander is merged permanent, get the real commander card
             final Card realCommander = source.getRealCommander();
             addCommanderDamage(realCommander, amount);
+            commanderHit = realCommander;
             view.updateCommanderDamage(this);
             if (realCommander != source) {
                 view.updateMergedCommanderDamage(source, realCommander);
@@ -735,7 +796,9 @@ public class Player extends GameEntity implements Comparable<Player> {
         runParams.put(AbilityKey.DefendingPlayer, game.getCombat() != null ? game.getCombat().getDefendingPlayerRelatedTo(source) : null);
         game.getTriggerHandler().runTrigger(TriggerType.DamageDone, runParams, isCombat);
 
-        game.fireEvent(new GameEventPlayerDamaged(PlayerView.get(this), CardView.get(source), amount, isCombat, infect));
+        game.fireEvent(new GameEventPlayerDamaged(PlayerView.get(this), CardView.get(source), amount, isCombat, infect,
+                commanderHit == null ? null : CardView.get(commanderHit),
+                forge.game.event.DamageFacts.of(game, source, null, isCombat, false)));
 
         return amount;
     }
@@ -865,7 +928,7 @@ public class Player extends GameEntity implements Comparable<Player> {
         if (!isInGame()) {
             return false;
         }
-        if (type.is(CounterEnumType.POISON) ? getSharedTeam().anyMatch(p -> StaticAbilityCantPutCounter.anyCantPutCounter(p, type))
+        if (type.is(CounterEnumType.POISON) ? anyOnFateTeam(p -> StaticAbilityCantPutCounter.anyCantPutCounter(p, type))
                 : StaticAbilityCantPutCounter.anyCantPutCounter(this, type)) {
             return false;
         }
@@ -888,7 +951,9 @@ public class Player extends GameEntity implements Comparable<Player> {
         }
 
         final int oldValue = getCounters(counterType);
-        final int newValue = addAmount + oldValue;
+        // moxgate patch 0041 (br-20261101-o671dn): saturate like Card.addCounterInternal (patch 0040); the
+        // multiset behind setCounters throws on a wrapped (negative) count. Both operands are non-negative.
+        final int newValue = Aggregates.addSaturated(addAmount, oldValue);
         this.setCounters(counterType, newValue, source, fireEvents);
 
         if (counterType.is(CounterEnumType.RAD) && newValue > 0) {
@@ -906,8 +971,15 @@ public class Player extends GameEntity implements Comparable<Player> {
         if (params != null) {
             runParams.putAll(params);
         }
-        for (int i = 0; i < addAmount; i++) {
-            runParams.put(AbilityKey.CounterAmount, oldValue + i + 1);
+        // moxgate patch 0041 (br-20261101-o671dn): one CounterAdded dispatch PER COUNTER is proportional to the
+        // counter VALUE, and an infect hit of two billion is two billion dispatches (214 s and still running in
+        // the probe: the game never reaches the state-based check that ends it). No script triggers CounterAdded
+        // on a player (every one is ValidCard$ a permanent) and the threshold ones read at most the twelfth
+        // counter (CounterAmount$ EQ12), so only the first 1024 counters of one add are announced one by one;
+        // CounterAddedOnce below still carries the full amount.
+        final int announced = Math.min(addAmount, 1024);
+        for (int i = 0; i < announced; i++) {
+            runParams.put(AbilityKey.CounterAmount, Aggregates.addSaturated(oldValue, i + 1));
             getGame().getTriggerHandler().runTrigger(TriggerType.CounterAdded, AbilityKey.newMap(runParams), false);
         }
         runParams.put(AbilityKey.CounterAmount, addAmount);
@@ -945,6 +1017,7 @@ public class Player extends GameEntity implements Comparable<Player> {
     public final void clearCounters() {
         if (counters.isEmpty()) { return; }
         counters.clear();
+        mirrorPoisonToMates(CounterEnumType.POISON, 0);
         view.updateCounters(this);
         getGame().fireEvent(new GameEventPlayerCounters(this, null, 0, 0));
     }
@@ -955,7 +1028,7 @@ public class Player extends GameEntity implements Comparable<Player> {
         view.updateCounters(this);
         // CR 810.10: one player gets the poison counters, and the team shares them
         if (counterType.is(CounterEnumType.POISON)) {
-            for (final Player p : getSharedTeam()) {
+            for (final Player p : getSharedFateTeam()) {
                 if (p != this) {
                     p.setCounters(counterType, num);
                     p.view.updateCounters(p);
@@ -982,6 +1055,7 @@ public class Player extends GameEntity implements Comparable<Player> {
     @Override
     public void setCounters(Multiset<CounterType> allCounters) {
         counters = allCounters;
+        mirrorPoisonToMates(CounterEnumType.POISON, allCounters.count(CounterEnumType.POISON));
         view.updateCounters(this);
         getGame().fireEvent(new GameEventPlayerCounters(this, null, 0, 0));
 
@@ -990,6 +1064,25 @@ public class Player extends GameEntity implements Comparable<Player> {
             this.createRadiationEffect(null);
         } else {
             this.removeRadiationEffect();
+        }
+    }
+
+    /**
+     * moxgate patch 0041 (Two-Headed Giant, CR 810.10): poison counters are the TEAM's. With
+     * {@code GameRules.sharedTeamPoison} the new poison count is written through to every in-game teammate, so
+     * {@code getCounters(POISON)} on either head is the team's number (810.10a), a removal on one head lowers both
+     * (810.10b) and "poisoned" is true for both (810.10d). Only poison: energy, rad and the rest stay with the head
+     * (810.5). No events or triggers for the mate: the head that received the counters is the "individual" recipient.
+     */
+    private void mirrorPoisonToMates(final CounterType type, final int n) {
+        if (!type.is(CounterEnumType.POISON) || !game.getRules().isSharedTeamPoison()) {
+            return;
+        }
+        for (final Player mate : getSharedFateTeam()) {
+            if (mate != this && mate.getCounters(type) != n) {
+                mate.setCounters(type, n);
+                mate.view.updateCounters(mate);
+            }
         }
     }
 
@@ -1205,12 +1298,22 @@ public class Player extends GameEntity implements Comparable<Player> {
 
         final Map<Player, CardCollection> toReveal = Maps.newHashMap();
 
+        int idle = 0; // moxgate 0141: passes that drew no card (a Draw replacement ran instead, or the library was empty)
         for (int i = 0; i < n; i++) {
             if (gameStarted && !canDraw()) {
                 return drawn;
             }
             CardCollectionView cards = doDraw(toReveal, cause, params, zone);
             if (cards == null) {
+                break;
+            }
+            // moxgate 0141: a draw that draws nothing (a Draw replacement with an empty library, or one that always replaces) runs the whole
+            // replacement handler per pass, so n = 2^31 never ended: at most EngineLimits.REPEATS_PER_EFFECT such passes per call, then
+            // the row. A pass that draws a card is bounded by the library, and is not counted.
+            if (cards.isEmpty() && ++idle >= forge.game.EngineLimits.REPEATS_PER_EFFECT) {
+                if (i + 1 < n) { // passes were still to come: the row (one per game)
+                    forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.REPEATS, game);
+                }
                 break;
             }
             drawn.addAll(cards);
@@ -1270,7 +1373,15 @@ public class Player extends GameEntity implements Comparable<Player> {
                 }
             }
 
-            c = game.getAction().moveTo(hand, c, cause, params);
+            // moxgate (Forge Truth E4): this is the one move that IS a draw (CR 121); an explore land, a
+            // tutor and "put into hand" ride the same Library -> Hand zone change and say nothing.
+            game.getAction().setMoveCause(ZoneChangeCause.of(ZoneChangeCause.Kind.DRAW, null,
+                    cause == null ? null : cause.getHostCard()));
+            try {
+                c = game.getAction().moveTo(hand, c, cause, params);
+            } finally {
+                game.getAction().setMoveCause(null);
+            }
             drawn.add(c);
 
             // CR 121.6c additional actions can't be performed when draw gets replaced
@@ -1482,7 +1593,7 @@ public class Player extends GameEntity implements Comparable<Player> {
             return null;
         }
 
-        discardedThisTurn.add(CardCopyService.getLKICopy(c));
+        discardedThisTurn.add(discardedHistory.keep(TurnHistory.key(c.getId(), 0), () -> CardCopyService.getLKICopy(c)));
 
         params.put(AbilityKey.Discard, true);
         params.put(AbilityKey.EffectOnly, effect);
@@ -1546,6 +1657,7 @@ public class Player extends GameEntity implements Comparable<Player> {
     }
     public final void resetDiscardedThisTurn() {
         discardedThisTurn.clear();
+        discardedHistory.clear();
     }
 
     public final int getNumExploredThisTurn() {
@@ -1638,7 +1750,16 @@ public class Player extends GameEntity implements Comparable<Player> {
 
         game.getUndoManager().barrier("Cards milled");
         for (Card m : milled) {
-            Card moved = game.getAction().moveTo(destination, m, sa, params);
+            // moxgate (Forge Truth E4): GameAction.mill is the only caller, and the only mover that mills
+            // (surveil, dig-the-rest and search ride the same Library -> Graveyard/Exile zone change).
+            game.getAction().setMoveCause(ZoneChangeCause.of(ZoneChangeCause.Kind.MILL, null,
+                    sa == null ? null : sa.getHostCard()));
+            final Card moved;
+            try {
+                moved = game.getAction().moveTo(destination, m, sa, params);
+            } finally {
+                game.getAction().setMoveCause(null);
+            }
             moved.setMilled(true);
 
             final Map<AbilityKey, Object> runParams = AbilityKey.mapFromPlayer(this);
@@ -1699,7 +1820,7 @@ public class Player extends GameEntity implements Comparable<Player> {
         Map<AbilityKey, Object> runParams = AbilityKey.mapFromCard(land);
         runParams.put(AbilityKey.Origin, land.getZone().getZoneType().name());
         // LKI from before the move remembers the zone the land is played from
-        final Card playedLKI = CardCopyService.getLKICopy(land);
+        final Card playedLKI = playedLandsHistory.keep(TurnHistory.key(land.getId(), 0), () -> CardCopyService.getLKICopy(land));
 
         game.copyLastState();
         final Card c = game.getAction().moveTo(getZone(ZoneType.Battlefield), land, cause);
@@ -1723,21 +1844,21 @@ public class Player extends GameEntity implements Comparable<Player> {
         if (!ignoreZoneAndTiming) {
             // CR 305.3
             if (!game.getPhaseHandler().isPlayerTurn(this)) {
-                return false;
+                return RefusalReasonSink.no("landNotYourTurn", land);
             }
             if (!canCastSorcery() && (landSa == null || !landSa.withFlash(land, this))) {
-                return false;
+                return RefusalReasonSink.no("sorcerySpeed", land);
             }
 
             final boolean mayPlay = landSa == null ? !land.mayPlay(this).isEmpty() : landSa.getMayPlay() != null;
             if (land.getOwner() != this && !mayPlay) {
-                return false;
+                return RefusalReasonSink.no("landNotOwner", land);
             }
 
             final Zone zone = game.getZoneOf(land);
             if (zone != null && (zone.is(ZoneType.Battlefield) || (!zone.is(ZoneType.Hand) && !mayPlay
                     && (landSa == null || !landSa.isAlternativeCost(AlternativeCost.Mayhem))))) {
-                return false;
+                return RefusalReasonSink.no("landZone", land);
             }
         }
 
@@ -1753,7 +1874,7 @@ public class Player extends GameEntity implements Comparable<Player> {
         }
 
         // check for adjusted max lands play per turn
-        return getLandsPlayedThisTurn() < getMaxLandPlays();
+        return getLandsPlayedThisTurn() < getMaxLandPlays() || RefusalReasonSink.no("landLimit", land);
     }
 
     public final int getMaxLandPlays() {
@@ -2051,7 +2172,7 @@ public class Player extends GameEntity implements Comparable<Player> {
                 return false;
             }
             // CR 810.8a: a teammate who can't lose the game keeps the whole team in it
-            if (getSharedTeam().anyMatch(p -> p != this && p.cantLoseCheck(state))) {
+            if (anyOnFateTeam(p -> p != this && p.cantLoseCheck(state))) {
                 return false;
             }
         }
@@ -2065,6 +2186,11 @@ public class Player extends GameEntity implements Comparable<Player> {
 
     public final void intentionalDraw() {
         setOutcome(PlayerOutcome.draw());
+    }
+
+    /** Moxgate: an engine loop guard ends the game as a draw and says why (the game log shows {@code cause}). */
+    public final void intentionalDraw(final String cause) {
+        setOutcome(PlayerOutcome.draw(cause));
     }
 
     public final boolean conceded() {
@@ -2092,7 +2218,17 @@ public class Player extends GameEntity implements Comparable<Player> {
     }
 
     public final boolean cantWin() {
-        return game.getReplacementHandler().cantHappenCheck(ReplacementType.GameWin, AbilityKey.mapFromAffected(this));
+        if (game.getReplacementHandler().cantHappenCheck(ReplacementType.GameWin, AbilityKey.mapFromAffected(this))) {
+            return true;
+        }
+        // moxgate (Two-Headed Giant, CR 810.8a): "if an effect says that a player can't win the game, that player's
+        // team can't win the game" - the mirror of upstream's team can't-lose check in loseConditionMet.
+        for (final Player mate : getSharedFateTeam()) {
+            if (mate != this && game.getReplacementHandler().cantHappenCheck(ReplacementType.GameWin, AbilityKey.mapFromAffected(mate))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public final boolean checkLoseCondition() {
@@ -2126,7 +2262,7 @@ public class Player extends GameEntity implements Comparable<Player> {
 
         if (game.getRules().hasAppliedVariant(GameType.Commander)) {
             for (Entry<Card, Integer> entry : getCommanderDamage()) {
-                if (entry.getValue() >= 21 && loseConditionMet(GameLossReason.CommanderDamage, null)) {
+                if (entry.getValue() >= game.getRules().getCommanderDamageThreshold() && loseConditionMet(GameLossReason.CommanderDamage, null)) {
                     return true;
                 }
             }
@@ -2210,11 +2346,7 @@ public class Player extends GameEntity implements Comparable<Player> {
     }
 
     public final int getOpponentLostLifeThisTurn() {
-        int lost = 0;
-        for (Player opp : getRegisteredOpponents()) {
-            lost += opp.getLifeLostThisTurn();
-        }
-        return lost;
+        return Aggregates.sum(getRegisteredOpponents(), Player::getLifeLostThisTurn); // moxgate patch 0041: saturating
     }
 
     public final boolean hasProwl(final SpellAbility sa) {
@@ -2320,6 +2452,7 @@ public class Player extends GameEntity implements Comparable<Player> {
     public final void resetLandsPlayedThisTurn() {
         landsPlayedThisTurn = 0;
         playedLandsThisTurn.clear();
+        playedLandsHistory.clear();
         view.updateNumLandThisTurn(this);
     }
     public final void setLandsPlayedThisTurn(int num) {
@@ -2349,7 +2482,7 @@ public class Player extends GameEntity implements Comparable<Player> {
         // Play the Sacrifice sound
         game.fireEvent(new GameEventCardSacrificed(CardView.get(cpy)));
 
-        sacrificedThisTurn.add(cpy);
+        sacrificedThisTurn.add(sacrificedHistory.keep(TurnHistory.key(cpy.getId(), 0), cpy));
 
         final Map<AbilityKey, Object> runParams = AbilityKey.mapFromPlayer(this);
         // use a copy that preserves last known information about the card (e.g. for Savra, Queen of the Golgari + Painter's Servant)
@@ -2365,6 +2498,7 @@ public class Player extends GameEntity implements Comparable<Player> {
     }
     public final void resetSacrificedThisTurn() {
         sacrificedThisTurn.clear();
+        sacrificedHistory.clear();
     }
 
     public final List<Card> getSpellsCastSinceBegOfYourLastTurn() {
@@ -2404,7 +2538,7 @@ public class Player extends GameEntity implements Comparable<Player> {
         return lifeGainedByTeamThisTurn;
     }
     public final void addLifeGainedByTeamThisTurn(int val) {
-        lifeGainedByTeamThisTurn += val;
+        lifeGainedByTeamThisTurn = Aggregates.addSaturated(lifeGainedByTeamThisTurn, val); // moxgate patch 0041
     }
 
     public final int getLifeGainedThisTurn() {
@@ -2416,6 +2550,15 @@ public class Player extends GameEntity implements Comparable<Player> {
 
     public final int getLifeGainedTimesThisTurn() {
         return lifeGainedTimesThisTurn;
+    }
+
+    /**
+     * moxgate patch 0041: writes the two "life gained this turn" counters that only {@code gainLife} otherwise
+     * touches. For restoring a snapshot: a plain field write, no replacement, trigger or event.
+     */
+    public final void restoreLifeGainedCounters(final int timesThisTurn, final int byTeamThisTurn) {
+        lifeGainedTimesThisTurn = timesThisTurn;
+        lifeGainedByTeamThisTurn = byTeamThisTurn;
     }
 
     public final int getLifeLostThisTurn() {
@@ -2704,12 +2847,30 @@ public class Player extends GameEntity implements Comparable<Player> {
      */
     public void runWithController(Runnable proc, PlayerController tempController) {
         long ts = game.getNextTimestamp();
+        tempSwapBase.addLast(getController());   // moxgate 0041: the controller in effect BEFORE this temporary swap
         addController(ts, this, tempController, false);
         try {
             proc.run();
         } finally {
             removeController(ts, false);
+            tempSwapBase.pollLast();
         }
+    }
+
+    /** moxgate 0041: the controllers that were in effect before each active {@link #runWithController} swap, oldest first. */
+    private final java.util.concurrent.ConcurrentLinkedDeque<PlayerController> tempSwapBase =
+            new java.util.concurrent.ConcurrentLinkedDeque<>();
+
+    /**
+     * moxgate 0041: the controller that DECIDES for this seat, ignoring a temporary {@link #runWithController} swap. The
+     * host's auto-pay runs the AI mana solver under a temporary PlayerControllerAi (InputPayMana.runAsAi) so that the
+     * solver can do its sums; that swap must not make the player's own choices for them. The colour of a surplus mana
+     * unit is the controller's choice (CR 605.3b, 106.1a), so it asks THIS controller. A controlled seat (Mindslaver) is
+     * not a temporary swap and still answers through {@link #getController()}.
+     */
+    public final PlayerController getDecidingController() {
+        final PlayerController base = tempSwapBase.peekFirst();
+        return base != null ? base : getController();
     }
 
     public final List<Card> getPlaneswalkedToThisTurn() {
@@ -2929,7 +3090,7 @@ public class Player extends GameEntity implements Comparable<Player> {
         return damage == null ? 0 : damage;
     }
     public void addCommanderDamage(Card commander, int damage) {
-        commanderDamage.merge(commander, damage, Integer::sum);
+        commanderDamage.merge(commander, damage, Aggregates::addSaturated); // moxgate patch 0041: CR 903.10a tally saturates
     }
 
     public ColorSet getCommanderColorID() {
@@ -2956,6 +3117,8 @@ public class Player extends GameEntity implements Comparable<Player> {
     public void resetCommanderStats() {
         commanderCast.clear();
         commanderDamage.clear();
+        // moxgate 0041: the readout too (Karn Liberated's restart left the old commander damage showing)
+        getView().updateCommanderDamage(this);
     }
 
     public void updateMergedCommanderInfo(Card target, Card commander) {
@@ -3136,6 +3299,10 @@ public class Player extends GameEntity implements Comparable<Player> {
         if (adventureItemCards  != null) {
             for (final IPaperCard cp : adventureItemCards) {
                 Card c = Card.fromPaperCard(cp, this);
+                // moxgate 0041 treachery: an identity starts face down (a Leader's face up) and its start-of-game abilities apply
+                if (game.getRules().isTreachery()) {
+                    forge.game.IdentityRules.dealt(this, c);
+                }
                 com.add(c);
                 c.setStartsGameInPlay(true);
             }
@@ -3304,6 +3471,7 @@ public class Player extends GameEntity implements Comparable<Player> {
     public static DetachedCardEffect createCompanionEffect(Card companion) {
         final String name = Lang.getInstance().getPossesive(companion.getDisplayName()) + " Companion Effect";
         DetachedCardEffect eff = new DetachedCardEffect(companion, name);
+        eff.setCompanionEffect(true); // moxgate (hookfacts)
 
         String addToHandAbility = "Mode$ Continuous | EffectZone$ Command | Affected$ Card.YouOwn+EffectSource | AffectedZone$ Command | AddAbility$ MoveToHand";
         String moveToHand = "ST$ ChangeZone | Cost$ 3 | Defined$ Self | Origin$ Command | Destination$ Hand | SorcerySpeed$ True | ActivationZone$ Command | SpellDescription$ Companion - Put CARDNAME in to your hand";
@@ -3344,7 +3512,10 @@ public class Player extends GameEntity implements Comparable<Player> {
 
         String effStr = "DB$ ChangeZone | Origin$ Battlefield,Graveyard,Exile,Library,Hand | Destination$ Command | Defined$ ReplacedCard";
 
-        String moved = "Event$ Moved | ValidCard$ " + validCommander + " | Secondary$ True | Optional$ True | OptionalDecider$ You | CommanderMoveReplacement$ True ";
+        // moxgate 0041: ExcludeOrigin$ Command. A commander already in the command zone has nowhere to be
+        // replaced to; without it Command Beacon / Netherborn Altar / Road of Return / Campfire asked "put it
+        // into the command zone instead?" and a yes left the commander where it was (br-20261109-6d57pe).
+        String moved = "Event$ Moved | ValidCard$ " + validCommander + " | Secondary$ True | Optional$ True | OptionalDecider$ You | CommanderMoveReplacement$ True | ExcludeOrigin$ Command ";
         if (game.getRules().hasAppliedVariant(GameType.TinyLeaders)) {
             moved += " | Destination$ Graveyard,Exile | Description$ If a commander would be put into its owner's graveyard or exile from anywhere, that player may put it into the command zone instead.";
         }
@@ -3766,6 +3937,10 @@ public class Player extends GameEntity implements Comparable<Player> {
     public boolean hasBlessing() {
         return blessingEffect != null;
     }
+    /** moxgate patch 0041: the command-zone EFFECT card that stands for the city's blessing (null without it). */
+    public Card getBlessingEffect() {
+        return blessingEffect;
+    }
     public void setBlessing(boolean bless, String setCode) {
         // no need to to change
         if ((blessingEffect != null) == bless) {
@@ -3838,10 +4013,23 @@ public class Player extends GameEntity implements Comparable<Player> {
         return equals(other) || other != null && game.getRules().hasSharedTeamTurns() && sameTeam(other);
     }
 
-    /** The players who take turns, hold priority and attack together, and share a life total, poison counters, wins and losses:
-     *  the whole team in Two-Headed Giant (CR 805, 810), otherwise this player alone. */
+    /** The players who take turns, hold priority and attack together: the whole team in Two-Headed Giant (CR 805) and, in moxgate,
+     *  Archenemy's heroes (shared hero turns), otherwise this player alone. NOT the team that shares life, poison counters, wins and
+     *  losses: that is {@link #getSharedFateTeam()}. */
     public final PlayerCollection getSharedTeam() {
         return game.getRules().hasSharedTeamTurns() ? getTeamMates(true) : new PlayerCollection(this);
+    }
+
+    /** moxgate patch 0041: the players who share a life total, poison counters, can't-lose / can't-win and the game's outcome (CR 810):
+     *  a giant's team, keyed on the TwoHeadedGiant variant ALONE, otherwise this player alone. Archenemy's heroes take their turns
+     *  together ({@link #getSharedTeam()}) but keep separate life, poison and fate (CR 104.3g). */
+    public final PlayerCollection getSharedFateTeam() {
+        return game.getRules().isSharedTeamFate() ? getTeamMates(true) : new PlayerCollection(this);
+    }
+
+    /** {@code test} on this player alone, or on every in-game head of a giant team: no collection is built outside a giant (hot path). */
+    private boolean anyOnFateTeam(final java.util.function.Predicate<Player> test) {
+        return game.getRules().isSharedTeamFate() ? getTeamMates(true).anyMatch(test) : test.test(this);
     }
 
     public final boolean sameTeam(final Player other) {

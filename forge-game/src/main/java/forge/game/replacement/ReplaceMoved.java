@@ -58,7 +58,17 @@ public class ReplaceMoved extends ReplacementEffect {
                 return false;
             }
         }
-        
+
+        // moxgate 0041: ExcludeOrigin, the mirror of ExcludeDestination. A null origin (a mutated pile's
+        // component re-seated by 0004's merged-pile loop) is never excluded, so an Origin whitelist is not
+        // used for this: it would drop that move's replacement.
+        if (hasParam("ExcludeOrigin")) {
+            ZoneType zt = (ZoneType) runParams.get(AbilityKey.Origin);
+            if (zt != null && ZoneType.listValueOf(getParam("ExcludeOrigin")).contains(zt)) {
+                return false;
+            }
+        }
+
         if (hasParam("Fizzle")) {
             // if Replacement look for Fizzle
             if (!runParams.containsKey(AbilityKey.Fizzle)) {
