@@ -91,7 +91,7 @@ public class MustBlockAi extends SpellAbilityAi {
                 Combat combat = ai.getGame().getCombat();
                 if (combat != null) {
                     Player defender = combat.getDefenderPlayerByAttacker(source);
-                    if (defender != null && combat.getAttackingPlayer().equals(ai)
+                    if (defender != null && combat.isAttackingPlayer(ai)
                             && defender.canLoseLife() && !defender.cantLoseForZeroOrLessLife()
                             && ComputerUtilCombat.lifeThatWouldRemain(defender, combat) <= 0) {
                         return new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);

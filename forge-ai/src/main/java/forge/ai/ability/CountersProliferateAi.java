@@ -62,7 +62,7 @@ public class CountersProliferateAi extends SpellAbilityAi {
 
         for (final Player o : ai.getOpponents()) {
             // Lethal poison - proliferating would win the game
-            if (o.getPoisonCounters() >= 9 && o.canReceiveCounters(CounterEnumType.POISON)
+            if (o.getPoisonCounters() >= o.getGame().getRules().getPoisonCountersToLose() - 1 && o.canReceiveCounters(CounterEnumType.POISON)
                     && !o.cantLoseCheck(GameLossReason.Poisoned)) {
                 return new AiAbilityDecision(100, AiPlayDecision.WillPlay);
             }
@@ -144,7 +144,7 @@ public class CountersProliferateAi extends SpellAbilityAi {
                 if (p.getCounters(poison) > 0 && p.canReceiveCounters(poison)) {
                     return (T) p;
                 }
-            } else if ((((p.getCounters(poison) <= 5 && aggroAI) || (p.getCounters(poison) == 0)) && p.getCounters(CounterEnumType.EXPERIENCE) + p.getCounters(CounterEnumType.ENERGY) >= 1) || !p.canReceiveCounters(poison)) {
+            } else if ((((p.getCounters(poison) <= p.getGame().getRules().getPoisonCountersToLose() / 2 && aggroAI) || (p.getCounters(poison) == 0)) && p.getCounters(CounterEnumType.EXPERIENCE) + p.getCounters(CounterEnumType.ENERGY) >= 1) || !p.canReceiveCounters(poison)) {
                 // poison is risky, should not proliferate them in most cases
                 return (T) p;
             }

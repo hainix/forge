@@ -33,7 +33,7 @@ public class BranchAi extends SpellAbilityAi {
             return new AiAbilityDecision(result ? 100 : 0, result ? AiPlayDecision.WillPlay : AiPlayDecision.CantPlayAi);
         } else if ("TgtAttacker".equals(aiLogic)) {
             final Combat combat = aiPlayer.getGame().getCombat();
-            if (combat == null || combat.getAttackingPlayer() != aiPlayer) {
+            if (combat == null || !combat.isAttackingPlayer(aiPlayer)) {
                 return new AiAbilityDecision(0, AiPlayDecision.CantPlayAi);
             }
 

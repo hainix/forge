@@ -18,6 +18,16 @@ public class TriggerTurnBegin extends Trigger {
         if (!matchesValidParam("ValidPlayer", runParams.get(AbilityKey.Player))) {
             return false;
         }
+        // moxgate 2HG stage 3 (CR 805.4d): the turn of a team begins once. A TurnBegin trigger that names no player (the
+        // "reset at the beginning of any turn" scripts) fires on the primary head's pass only; one that names players
+        // (ValidPlayer$ Player) keeps firing once per head.
+        final Object who = runParams.get(AbilityKey.Player);
+        if (!hasParam("ValidPlayer") && who instanceof forge.game.player.Player) {
+            final forge.game.phase.PhaseHandler ph = getHostCard().getGame().getPhaseHandler();
+            if (ph.getActivePlayers().size() > 1 && ph.actingPlayers().get(0) != who) {
+                return false; // once per team turn, on the first head still in the game
+            }
+        }
         return true;
     }
 

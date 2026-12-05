@@ -163,7 +163,7 @@ public class CountersPutAi extends CountersAi {
                 if (abTgt.canTgtPlayer()) {
                     // try to kill opponent with Poison
                     PlayerCollection oppList = ai.getOpponents().filter(PlayerPredicates.isTargetableBy(sa));
-                    PlayerCollection poisonList = oppList.filter(PlayerPredicates.hasCounter(CounterEnumType.POISON, 9));
+                    PlayerCollection poisonList = oppList.filter(PlayerPredicates.hasCounter(CounterEnumType.POISON, ai.getGame().getRules().getPoisonCountersToLose() - 1)); // moxgate 2HG stage 4: not a hard-coded 9
                     if (!poisonList.isEmpty()) {
                         sa.getTargets().add(poisonList.max(PlayerPredicates.compareByLife()));
                         return new AiAbilityDecision(1000, AiPlayDecision.WillPlay);

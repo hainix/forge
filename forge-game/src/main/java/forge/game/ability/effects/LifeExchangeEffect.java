@@ -52,6 +52,12 @@ public class LifeExchangeEffect extends SpellAbilityEffect {
             p2 = tgtPlayers.get(1);
         }
 
+        if (!p1.equals(p2) && p1.getGame().getRules().isSharedTeamLife() && p1.sameTeam(p2)) {
+            // moxgate (Two-Headed Giant, CR 810.9e): a player can't exchange life totals with their teammate; the
+            // exchange won't happen (and the team's one total could not change by it anyway).
+            return;
+        }
+
         final int life1 = p1.getLife();
         final int life2 = p2.getLife();
         final int diff = Math.abs(life1 - life2);

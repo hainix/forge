@@ -542,7 +542,8 @@ public class YieldController {
         if (!shouldEvaluateInterrupts()) return;
         PlayerView local = owner.getLocalPlayerView();
         if (local == null) return;
-        if (getBoolPref(FPref.YIELD_INTERRUPT_ON_ATTACKERS) && isBeingAttacked(combat, local)) {
+        GameView gv = owner.getGui() != null ? owner.getGui().getGameView() : null;
+        if (getBoolPref(FPref.YIELD_INTERRUPT_ON_ATTACKERS) && (isBeingAttacked(combat, local) || isPartnerBeingAttacked(gv, combat, local))) {
             applyInterrupt();
         }
     }
@@ -616,6 +617,30 @@ public class YieldController {
         if (!getBoolPref(FPref.YIELD_AUTO_PASS_NO_ACTIONS)) return false;
         if (autoPassInterrupted) return false;
         return player != null && !player.hasAvailableActions();
+    }
+
+    /**
+     * moxgate 0113 (2HG, CR 805.10d): in a shared-turns game the defending team is attacked as one, and one life total is
+     * at stake, so an attack aimed at a partner head (or its planeswalker or battle) interrupts a yield like one aimed at me.
+     */
+    public static boolean isPartnerBeingAttacked(GameView gv, CombatView combatView, PlayerView player) {
+        if (combatView == null || gv == null || player == null) return false;
+        forge.game.Game game = gv.getGame();
+        if (game == null || !game.getRules().isSharedTeamTurns()) return false;
+        for (forge.game.player.Player p : game.getRegisteredPlayers()) {
+            if (!p.getView().equals(player)) continue;
+            for (forge.game.player.Player mate : p.getTeamMates(false)) {
+                PlayerView mateView = mate.getView();
+                if (!combatView.getAttackersOf(mateView).isEmpty()) return true;
+                for (forge.game.GameEntityView defender : combatView.getDefenders()) {
+                    if (defender instanceof CardView cardDefender && mateView.equals(cardDefender.getController()) &&
+                            !combatView.getAttackersOf(defender).isEmpty()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean isBeingAttacked(CombatView combatView, PlayerView player) {

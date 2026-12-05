@@ -453,7 +453,8 @@ public class DrawAi extends SpellAbilityAi {
                 // try to make opponent lose to poison
                 // currently only Caress of Phyrexia
                 if (getPoison != null && oppA.canReceiveCounters(CounterEnumType.POISON)) {
-                    if (oppA.getPoisonCounters() + numCards > 9) {
+                    // moxgate 2HG stage 4: one short of the game's loss threshold (9 of 10, 14 of a giant team's 15)
+                    if (oppA.getPoisonCounters() + numCards > oppA.getGame().getRules().getPoisonCountersToLose() - 1) {
                         sa.getTargets().add(oppA);
                         return true;
                     }
@@ -497,7 +498,7 @@ public class DrawAi extends SpellAbilityAi {
                 }
 
                 if (getPoison != null && ai.canReceiveCounters(CounterEnumType.POISON)) {
-                    if (numCards + ai.getPoisonCounters() >= 8) {
+                    if (numCards + ai.getPoisonCounters() >= ai.getGame().getRules().getPoisonCountersToLose() - 2) { // moxgate 2HG stage 4
                         aiTarget = false;
                     }
                 }
@@ -554,7 +555,7 @@ public class DrawAi extends SpellAbilityAi {
                 }
 
                 // ally would lose because of poison
-                if (getPoison != null && ally.canReceiveCounters(CounterEnumType.POISON) && ally.getPoisonCounters() + numCards > 9) {
+                if (getPoison != null && ally.canReceiveCounters(CounterEnumType.POISON) && ally.getPoisonCounters() + numCards > ally.getGame().getRules().getPoisonCountersToLose() - 1) { // moxgate 2HG stage 4
                         continue;
                 }
 

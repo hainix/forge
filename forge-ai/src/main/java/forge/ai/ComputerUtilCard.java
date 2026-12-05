@@ -856,7 +856,7 @@ public class ComputerUtilCard {
         Combat combat = new Combat(opp);
         //Use actual attackers if available, else consider all possible attackers
         Combat currentCombat = ai.getGame().getCombat();
-        if (currentCombat != null && currentCombat.getAttackingPlayer() != ai) {
+        if (currentCombat != null && !currentCombat.isAttackingPlayer(ai)) {
             for (Card c : currentCombat.getAttackers()) {
                 combat.addAttacker(c, ai);
             }
@@ -894,7 +894,7 @@ public class ComputerUtilCard {
      * @return attacker will die
      */
     public static boolean canBeBlockedProfitably(final Player ai, Card attacker, boolean checkingOther) {
-        AiBlockController aiBlk = new AiBlockController(ai, checkingOther);
+        AiBlockController aiBlk = new AiBlockController(ai, checkingOther).withTeammateBlockers(false); // moxgate 2HG stage 4: a giant's partner blocks too
         Combat combat = new Combat(ai);
         // avoid removing original attacker
         attacker.setCombatLKI(null);

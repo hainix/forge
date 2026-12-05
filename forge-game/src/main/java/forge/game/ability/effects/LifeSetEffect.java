@@ -58,6 +58,10 @@ public class LifeSetEffect extends SpellAbilityEffect {
             return;
         }
 
+        if (source.getGame().getRules().isSharedTeamLife()) {
+            players = onePlayerPerTeam(players, sa);
+        }
+
         if (redistribute) {
             for (final Player p : players) {
                 if (!p.isInGame()) {
@@ -91,6 +95,46 @@ public class LifeSetEffect extends SpellAbilityEffect {
             final Map<AbilityKey, Object> runParams = AbilityKey.mapFromPIMap(lossMap);
             source.getGame().getTriggerHandler().runTrigger(TriggerType.LifeLostAll, runParams, false);
         }
+    }
+
+    /**
+     * moxgate (Two-Headed Giant, CR 810.9d / 810.9f): "if an effect would set the life total of each player on a team
+     * to a number, that team chooses one of its members. On that team, only that player is affected", and a
+     * redistribution may not affect more than one member of each team. The team shares one total, so setting both
+     * heads would only choose who takes the life-loss and life-gain triggers; this keeps one head per team. The
+     * activating player chooses for their own team, a team the effect's controller is not on picks through its
+     * first member. A team with a single member in {@code players} is untouched (order is preserved).
+     */
+    private static PlayerCollection onePlayerPerTeam(final PlayerCollection players, final SpellAbility sa) {
+        final PlayerCollection kept = new PlayerCollection();
+        final PlayerCollection handled = new PlayerCollection();
+        for (final Player p : players) {
+            if (handled.contains(p)) {
+                continue;
+            }
+            final PlayerCollection team = new PlayerCollection();
+            for (final Player q : players) {
+                if (q.equals(p) || p.sameTeam(q)) {
+                    team.add(q);
+                }
+            }
+            handled.addAll(team);
+            if (team.size() == 1) {
+                kept.add(p);
+                continue;
+            }
+            final Player chooser = team.contains(sa.getActivatingPlayer()) ? sa.getActivatingPlayer() : team.get(0);
+            final Player pick = chooser.getController().chooseSingleEntityForEffect(team, sa,
+                    Localizer.getInstance().getMessage("lblChoosePlayer"), null);
+            kept.add(pick == null ? team.get(0) : pick);
+        }
+        final PlayerCollection ordered = new PlayerCollection();
+        for (final Player p : players) {
+            if (kept.contains(p)) {
+                ordered.add(p);
+            }
+        }
+        return ordered;
     }
 
     private static List<Integer> getDistribution(List<Player> players, boolean top, List<Integer> remainingChoices) {

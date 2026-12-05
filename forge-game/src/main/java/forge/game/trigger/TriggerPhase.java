@@ -21,6 +21,7 @@ import java.util.Map;
 
 import forge.game.ability.AbilityKey;
 import forge.game.card.Card;
+import forge.game.phase.PhaseHandler;
 import forge.game.player.Player;
 import forge.game.spellability.SpellAbility;
 import forge.util.Localizer;
@@ -59,9 +60,15 @@ public class TriggerPhase extends Trigger {
         if (!matchesValidParam("ValidPlayer", player)) {
             return false;
         }
+        // moxgate 0113 (2HG, CR 805.4d): a head of the turn who has left the game is not acted for: nothing triggers for a departed player
+        final PhaseHandler ph = getHostCard().getGame().getPhaseHandler();
+        if (player != null && !ph.actingPlayers().contains(player) && ph.getActivePlayers().contains(player)) {
+            return false;
+        }
         // CR 805.4d: an ability that doesn't refer to that player triggers once per team step, for the first active player it matches
+        // (moxgate 0113: over actingPlayers(), the heads still in the game, so a departed first head cannot swallow the trigger)
         if (getHostCard().getGame().getRules().hasSharedTeamTurns() && !refersToTriggering(AbilityKey.Player)) {
-            for (final Player earlier : getHostCard().getGame().getPhaseHandler().getActivePlayers()) {
+            for (final Player earlier : ph.actingPlayers()) {
                 if (earlier.equals(player)) {
                     break;
                 }

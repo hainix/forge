@@ -73,6 +73,8 @@ public class PlayerProperty {
             }
         } else if (property.equals("committedCrimeThisTurn")) {
             if (player.getCommittedCrimeThisTurn() < 1) return false;
+        } else if (game.getRules().isTreachery() && forge.game.IdentityRules.isRoleProperty(property)) { // moxgate 0113 treachery (CR 372.7): "[Role] player"
+            if (!forge.game.IdentityRules.hasRoleProperty(player, property)) { return false; }
         } else if (property.equals("isMonarch")) {
             if (!player.isMonarch()) {
                 return false;
@@ -170,7 +172,7 @@ public class PlayerProperty {
                 return false;
             }
         } else if (property.equals("Attacking")) {
-            if (game.getCombat() == null || !player.equals(game.getCombat().getAttackingPlayer())) {
+            if (game.getCombat() == null || !game.getCombat().getAttackingPlayers().contains(player)) {
                 return false;
             }
         } else if (property.equals("Defending")) {

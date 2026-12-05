@@ -80,6 +80,133 @@ public class AiBlockController {
         ai = p;
     }
 
+    // moxgate 2HG stage 4 (AI speed): a giant AI's attack plan solves the opposing team's crackback once per candidate attacker, and
+    // each solve asks the same "would this blocker survive / kill that attacker" of the same creature pairs (the board does not
+    // move during the plan). Inside a verdict SCOPE (opened by the attack plan, closed in its finally, never outliving one
+    // decision) the first-stage answers are remembered per pair, asking player and attack, and only while the combat holds no
+    // blocks yet. The attack is part of the question: exalted counts only for a lone attacker, so one pair can get two answers
+    // as the plan tries different attacker sets. Outside a scope (every other mode, every other caller) nothing is remembered.
+    private static final ThreadLocal<Map<List<Integer>, Boolean>> VERDICTS = new ThreadLocal<>();
+    private static final java.util.concurrent.atomic.AtomicInteger VERDICT_HITS = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** @return true when THIS call opened the scope (and so must close it); false when one was already open. */
+    public static boolean openVerdictScope() {
+        if (VERDICTS.get() != null) {
+            return false;
+        }
+        VERDICTS.set(new HashMap<>());
+        return true;
+    }
+
+    public static void closeVerdictScope(final boolean opened) {
+        if (opened) {
+            VERDICTS.remove();
+        }
+    }
+
+    public static boolean verdictScopeOpen() {
+        return VERDICTS.get() != null;
+    }
+
+    /** How many pair questions a scope answered from memory over this JVM's life, all game threads together (a test seam). */
+    public static int verdictHits() {
+        return VERDICT_HITS.get();
+    }
+
+    /** The first-stage "would {@code blocker} be destroyed blocking {@code attacker}" answer this controller's player would get, memoised inside a scope (a test seam). */
+    public boolean destroysBlocker(final Combat combat, final Card attacker, final Card blocker) {
+        return verdict(combat, attacker, blocker, true);
+    }
+
+    private boolean verdict(final Combat combat, final Card attacker, final Card blocker, final boolean destroysBlocker) {
+        final Map<List<Integer>, Boolean> memo = VERDICTS.get();
+        final boolean inCombat = attacker.getGame().getPhaseHandler().inCombat();
+        if (memo == null || !combat.getAllBlockers().isEmpty()) {
+            return destroysBlocker ? ComputerUtilCombat.canDestroyBlocker(ai, blocker, attacker, combat, false, inCombat)
+                    : ComputerUtilCombat.canDestroyAttacker(ai, attacker, blocker, combat, false, inCombat);
+        }
+        // the asking player is part of the question (ComputerUtil.canRegenerate(ai, ..) reads it): a partner, a nested
+        // canBeBlockedProfitably(defender, ..) or another head's prediction asking about the same pair gets its own answer.
+        // So is the attack: every attacker and whom it attacks (a player and a planeswalker are told apart by sign).
+        final List<Integer> key = new ArrayList<>();
+        Collections.addAll(key, attacker.getId(), blocker.getId(), ai.getId(), destroysBlocker ? 1 : 0);
+        for (final Card a : combat.getAttackers()) {
+            final GameEntity d = combat.getDefenderByAttacker(a);
+            key.add(a.getId());
+            key.add(d == null ? 0 : d instanceof Card ? d.getId() + 1 : -d.getId() - 1);
+        }
+        final Boolean seen = memo.get(key);
+        if (seen != null) {
+            VERDICT_HITS.incrementAndGet();
+            return seen;
+        }
+        final boolean v = destroysBlocker ? ComputerUtilCombat.canDestroyBlocker(ai, blocker, attacker, combat, false, inCombat)
+                : ComputerUtilCombat.canDestroyAttacker(ai, attacker, blocker, combat, false, inCombat);
+        memo.put(key, v);
+        return v;
+    }
+
+    // moxgate 2HG stage 4: a giant's block is the team's (CR 805.10d). With teammate blockers on, the creatures of the AI's
+    // partner are in the pool the blocks are chosen from, so the danger to the SHARED life total is judged with the partner's
+    // blockers counted. SIMULATION (plan == false, a prediction on a throwaway combat) keeps every such block. PLAN (the real
+    // declaration, only for a partner AI who is asked AFTER this head) strips the partner's creatures back out when the
+    // choice is made: those blocks are the partner's own declaration, this head only declines to throw its creatures away
+    // for a block the partner will make. Off (the default) outside a giant, where nothing here runs.
+    private boolean teamPool = false;
+    private boolean stripMates = false;
+
+    public AiBlockController withTeammateBlockers(final boolean plan) {
+        if (ComputerUtilCombat.isGiantHead(ai)) {
+            teamPool = true;
+            stripMates = plan;
+        }
+        return this;
+    }
+
+    /** Does the partner {@code mate} declare its blocks AFTER this head, and is it an AI that will decide for itself? */
+    private boolean mateDeclaresAfter(final Player mate) {
+        if (!mate.getController().isAI()) {
+            return false;
+        }
+        final forge.game.Game g = ai.getGame();
+        Player p = g.getPhaseHandler().getPlayerTurn();
+        for (int i = 0; p != null && i <= g.getRegisteredPlayers().size(); i++) {
+            p = g.getNextPlayerAfter(p);
+            if (p == ai) {
+                return true;
+            }
+            if (p == mate) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /** The creatures this head chooses blocks from: its own, plus (teammate blockers on) its partner's. */
+    private List<Card> blockerPool() {
+        final List<Card> pool = ai.getCreaturesInPlay();
+        if (teamPool) {
+            for (final Player mate : ai.getTeamMates(false)) {
+                if (!stripMates || mateDeclaresAfter(mate)) {
+                    pool.addAll(mate.getCreaturesInPlay());
+                }
+            }
+        }
+        return pool;
+    }
+
+    private Set<Player> planMates() {
+        final Set<Player> out = new HashSet<>();
+        if (teamPool && stripMates) {
+            for (final Player mate : ai.getTeamMates(false)) {
+                if (mateDeclaresAfter(mate)) {
+                    out.add(mate);
+                }
+            }
+        }
+        return out;
+    }
+
     // finds the creatures able to block the attacker
     private static List<Card> getPossibleBlockers(final Combat combat, final Card attacker, final List<Card> blockersLeft, final boolean solo) {
         final List<Card> blockers = new ArrayList<>();
@@ -105,7 +232,7 @@ public class AiBlockController {
         // Usually don't check attacker static abilities at this point since the attackers have already attacked and, thus,
         // their P/T modifiers are active and are counted as a part of getNetPower/getNetToughness unless we're simulating an outcome outside of real combat
         for (final Card b : blockersLeft) {
-            if (!ComputerUtilCombat.canDestroyBlocker(ai, b, attacker, combat, false, attacker.getGame().getPhaseHandler().inCombat())) {
+            if (!verdict(combat, attacker, b, true)) {
                 blockers.add(b);
             }
         }
@@ -119,12 +246,25 @@ public class AiBlockController {
         // Usually don't check attacker static abilities at this point since the attackers have already attacked and, thus,
         // their P/T modifiers are active and are counted as a part of getNetPower/getNetToughness unless we're simulating an outcome outside of real combat
         for (final Card b : blockersLeft) {
-            if (ComputerUtilCombat.canDestroyAttacker(ai, attacker, b, combat, false, attacker.getGame().getPhaseHandler().inCombat())) {
+            if (verdict(combat, attacker, b, false)) {
                 blockers.add(b);
             }
         }
 
         return blockers;
+    }
+
+    /** moxgate 2HG stage 2: does {@code other} lose the life this AI loses (a teammate in a game with one life total per team)? */
+    private boolean sharesLifeWithAi(final Player other) {
+        return ai.getSharedFateTeam().contains(other);
+    }
+
+    /** Is {@code defender} this player, a teammate sharing the life total, or a planeswalker/battle this player protects? */
+    private boolean isAimedAtMe(final GameEntity defender) {
+        if (defender instanceof Card card) {
+            return card.getController().equals(ai) || (card.isBattle() && ai.equals(card.getProtectingPlayer()));
+        }
+        return defender.equals(ai) || (defender instanceof Player p && sharesLifeWithAi(p));
     }
 
     private List<Card> sortPotentialAttackers(final Combat combat) {
@@ -135,7 +275,17 @@ public class AiBlockController {
 
         // If I don't have any planeswalkers then sorting doesn't really matter
         if (defenders.size() == 1 || !attackingCmd.isEmpty()) {
-            final CardCollection attackers = combat.getAttackersOf(defenders.get(0));
+            // moxgate: the attackers aimed at THIS player. Stock read combat.getAttackersOf(defenders.get(0)), the attacker's
+            // FIRST defender: the AI only for the first opponent in turn order, so the 2nd and later opponent of a multiplayer
+            // game saw no attackers and never blocked a commander that was lethal to it (CR 903.10a, 509.1a). With one defender
+            // (a two-player game) that is the same list as before. A planeswalker or battle this player protects counts too, and
+            // so does the partner of a shared-life team (the per-defender loop below applies the same test).
+            final CardCollection attackers = new CardCollection();
+            for (final GameEntity defender : defenders) {
+                if (defenders.size() == 1 || isAimedAtMe(defender)) {
+                    attackers.addAll(combat.getAttackersOf(defender));
+                }
+            }
             // Begin with the attackers that pose the biggest threat
             ComputerUtilCard.sortByEvaluateCreature(attackers);
             CardLists.sortByPowerDesc(attackers);
@@ -171,7 +321,11 @@ public class AiBlockController {
                 // Begin with the attackers that pose the biggest threat
                 CardLists.sortByPowerDesc(ccAttackers);
                 sortedAttackers.addAll(ccAttackers);
-            } else if (defender instanceof Player p && defends.test(p)) {
+            } else if (defender instanceof Player p && (defends.test(p) || sharesLifeWithAi(p))) {
+                // moxgate 2HG stage 2 (design 6.3): a creature aimed at the partner threatens the shared pool, so it is
+                // sorted with (and blocked like) the ones aimed at this player; upstream's defends (sharesTeamWith, the TURN team)
+                // covers a giant and Archenemy's heroes, sharesLifeWithAi (the FATE team) adds the shared-pool threat.
+                // (accumulate for both: the partner may come before this player in the defender list)
                 firstAttacker.addAll(combat.getAttackersOf(defender));
             }
         }
@@ -1073,8 +1227,8 @@ public class AiBlockController {
         }
     }
     public void assignBlockersForCombat(final Combat combat, final CardCollection excludedBlockers) {
-        // TODO plan blocks together with teammates (CR 805.10d)
-        List<Card> possibleBlockers = ai.getCreaturesInPlay();
+        // moxgate 2HG stage 4: plan blocks together with teammates (CR 805.10d), upstream's TODO here: see blockerPool
+        List<Card> possibleBlockers = blockerPool();
         if (excludedBlockers != null && !excludedBlockers.isEmpty()) {
             possibleBlockers.removeAll(excludedBlockers);
         }
@@ -1087,7 +1241,7 @@ public class AiBlockController {
      * @param blockers blockers to add in addition to creatures already in play
      */
     public void assignAdditionalBlockers(final Combat combat, CardCollectionView blockers) {
-        List<Card> possibleBlockers = ai.getCreaturesInPlay();
+        List<Card> possibleBlockers = blockerPool();
         for (Card c : blockers) {
             if (!possibleBlockers.contains(c)) {
                 possibleBlockers.add(c);
@@ -1104,7 +1258,7 @@ public class AiBlockController {
      * @param givenAttackers specific attackers to consider
      */
     public void assignBlockersGivenAttackers(final Combat combat, List<Card> givenAttackers) {
-        List<Card> possibleBlockers = ai.getCreaturesInPlay();
+        List<Card> possibleBlockers = blockerPool();
         attackers = givenAttackers;
         assignBlockers(combat, possibleBlockers);
     }
@@ -1115,6 +1269,21 @@ public class AiBlockController {
      * @param possibleBlockers list of blockers to be considered
      */
     private void assignBlockers(final Combat combat, List<Card> possibleBlockers) {
+        final Set<Player> mates = planMates();
+        if (mates.isEmpty()) {
+            assignBlockersInner(combat, possibleBlockers);
+            return;
+        }
+        final Set<Card> alreadyBlocking = new HashSet<>(combat.getAllBlockers());
+        assignBlockersInner(combat, possibleBlockers);
+        for (final Card b : new ArrayList<>(combat.getAllBlockers())) {
+            if (mates.contains(b.getController()) && !alreadyBlocking.contains(b)) {
+                combat.removeFromCombat(b); // the partner's own declaration, still to come
+            }
+        }
+    }
+
+    private void assignBlockersInner(final Combat combat, List<Card> possibleBlockers) {
         if (attackers.isEmpty()) {
             return;
         }

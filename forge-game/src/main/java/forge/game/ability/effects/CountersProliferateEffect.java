@@ -52,6 +52,8 @@ public class CountersProliferateEffect extends SpellAbilityEffect {
             default:
                 return;
         }
+        // moxgate 0113: at most EngineLimits.REPEATS_PER_EFFECT passes (each asks the player and runs triggers), after any doubling
+        num = forge.game.EngineLimits.repeats(game, num);
 
         PlayerController pc = p.getController();
 
@@ -70,7 +72,7 @@ public class CountersProliferateEffect extends SpellAbilityEffect {
                 for (final CounterType ct : ge.getCounters().elementSet()) {
                     // CR 701.34b: poison counters are shared by a team, so only one chosen player of a team gets another
                     if (ct.is(CounterEnumType.POISON) && ge instanceof Player pl) {
-                        if (poisoned.stream().anyMatch(q -> q.getSharedTeam().contains(pl))) {
+                        if (poisoned.stream().anyMatch(q -> q.getSharedFateTeam().contains(pl))) {
                             continue;
                         }
                         poisoned.add(pl);
