@@ -1118,15 +1118,9 @@ public class AbilityUtils {
             }
         } else if (defined.equals("AttackingPlayer")) {
             if (game.getPhaseHandler().inCombat()) {
-                // CR 805.10c: for a blocking creature, the player controlling what it blocks
-                final CardCollection blocked = game.getCombat().getAttackersBlockedBy(card);
-                if (blocked.isEmpty()) {
-                    players.add(game.getCombat().getAttackingPlayer());
-                } else {
-                    for (final Card attacker : blocked) {
-                        players.add(attacker.getController());
-                    }
-                }
+                // moxgate 2HG stage 3 (CR 805.10c): one specific attacking player, the one tied to the card in context
+                // (flag-driven shared turns; upstream 2.0.16 instead lists the controllers of the attackers a blocker blocks)
+                players.add(game.getCombat().getAttackingPlayerRelatedTo(card, player));
             }
         } else if (defined.equals("DefendingPlayer")) {
             players.add(game.getCombat().getDefendingPlayerRelatedTo(card));
@@ -1171,7 +1165,25 @@ public class AbilityUtils {
         } else if (defined.equals("Exiler")) {
             players.add(card.getExiledBy());
         } else if (defined.equals("ActivePlayer")) {
-            players.add(game.getPhaseHandler().getPlayerTurn());
+            // moxgate 2HG stage 4 (Arboria): a TurnBegin / Phase trigger on a shared team turn fires once per head (805.4d) with
+            // that head as its triggering player, and "the active player" it names is the head it fires for. The 805.9 pick below
+            // would name one head for both firings (clearing one head twice, the other never).
+            Player firingHead = null;
+            if (sa instanceof SpellAbility && game.getRules().isSharedTeamTurns()) {
+                final SpellAbility root = ((SpellAbility) sa).getRootAbility();
+                final Trigger trig = root == null ? null : root.getTrigger();
+                if (trig != null && (trig.getMode() == TriggerType.TurnBegin || trig.getMode() == TriggerType.Phase)
+                        && root.getTriggeringObject(AbilityKey.Player) instanceof Player tp
+                        && game.getPhaseHandler().getActivePlayers().contains(tp)) {
+                    firingHead = tp;
+                }
+            }
+            if (firingHead != null) {
+                players.add(firingHead);
+            } else {
+                // moxgate 2HG stage 2 (CR 805.9): the ability's controller chooses which active player
+                players.add(game.getPhaseHandler().chooseActivePlayer(player, sa instanceof SpellAbility ? (SpellAbility) sa : null));
+            }
         } else if (defined.equals("You")) {
             players.add(player);
         } else if (defined.equals("Opponent")) {
@@ -1302,6 +1314,10 @@ public class AbilityUtils {
     //
     /////////////////////////////////////////////////////////////////////////////////////
     public static void resolve(final SpellAbility sa) {
+        // moxgate 0020 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(sa.getHostCard().getGame());
+        epoch_.enter();
+        try {
         if (sa == null) {
             return;
         }
@@ -1333,6 +1349,10 @@ public class AbilityUtils {
             return;
         }
         resolveApiAbility(sa, game);
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     private static void resolvePreAbilities(final SpellAbility sa, final Game game) {
@@ -1380,6 +1400,16 @@ public class AbilityUtils {
     }
 
     private static void resolveApiAbility(final SpellAbility sa, final Game game) {
+        // moxgate 2HG stage 3 (CR 805.9): "the active player" may prompt its controller only while this effect is applied
+        game.getPhaseHandler().beginApplyingEffect(sa);
+        try {
+            resolveApiAbilityApplied(sa, game);
+        } finally {
+            game.getPhaseHandler().endApplyingEffect(sa);
+        }
+    }
+
+    private static void resolveApiAbilityApplied(final SpellAbility sa, final Game game) {
         final Card card = sa.getHostCard();
 
         String msg = "AbilityUtils:resolveApiAbility: try to resolve API ability";
@@ -1439,6 +1469,10 @@ public class AbilityUtils {
 
         if (alreadyPaid == isSwitched) {
             sa.resolve();
+        } else if (isSwitched && (sa.getSubAbility() == null || !execSubsWhenNotPaid)) {
+            // moxgate (owner 2026-11-10): "you may pay ... if you do, ...": nobody paid, so the effect did not happen. Said in the
+            // log, as a trigger whose cost was not paid is (WrappedAbility.didNothingRow); a sub-ability that still runs says it itself.
+            forge.game.trigger.WrappedAbility.didNothingRow(sa.getActivatingPlayer(), source, "cost");
         }
 
         if (alreadyPaid && execSubsWhenPaid || !alreadyPaid && execSubsWhenNotPaid) { // switched refers only to main ability!
@@ -1680,7 +1714,8 @@ public class AbilityUtils {
                             return doXMath(cycleSA.getXManaCostPaid(), expr, c, ctb);
                         }
                         if (TriggerType.TurnFaceUp.equals(t.getMode())) {
-                            SpellAbility turnupSA = (SpellAbility) sa.getTriggeringObject(AbilityKey.Cause);
+                            // moxgate 0020 treachery: an unveil's X reaches the sub-abilities of its trigger (read from the root)
+                            SpellAbility turnupSA = (SpellAbility) (c.getGame().getRules().isTreachery() ? root : sa).getTriggeringObject(AbilityKey.Cause);
                             if (turnupSA == null || turnupSA.getXManaCostPaid() == null) {
                                 return doXMath(0, expr, c, ctb);
                             }
@@ -2021,7 +2056,11 @@ public class AbilityUtils {
         }
 
         if (sq[0].equals("ColorsColorIdentity")) {
-            return doXMath(c.getController().getCommanderColorID().countColors(), expr, c, ctb);
+            // getCommanderColorID() is null whenever the player has no commanders — a
+            // non-Commander game, or a seat whose commander was never populated. No commanders
+            // is zero colors; dereferencing it killed the game thread.
+            final forge.card.ColorSet identity = c.getController().getCommanderColorID();
+            return doXMath(identity == null ? 0 : identity.countColors(), expr, c, ctb);
         }
 
         // Count$Foretold.<True>.<False>
@@ -2188,8 +2227,13 @@ public class AbilityUtils {
         // Count$IfCastInOwnMainPhase.<numMain>.<numNotMain>
         if (sq[0].endsWith("InOwnMainPhase")) {
             final PhaseHandler cPhase = game.getPhaseHandler();
+            // Moxgate: the AI sizes a spell's targets and amounts while it is still in hand, before castFrom is set, so
+            // "if you cast this spell during your main phase" read as not cast (Return to Dust took one target).
+            // A spell about to be cast counts as cast here; a human's spell is already on the stack.
+            final boolean aboutToBeCast = ctb instanceof SpellAbility csa && csa.isSpell() && csa.getHostCard() == c
+                    && !c.isInZone(ZoneType.Stack) && !c.isInZone(ZoneType.Battlefield);
             final boolean isMyMain = cPhase.getPhase().isMain() && cPhase.isPlayerTurn(player) &&
-                    (!sq[0].startsWith("IfCast") || c.wasCast());
+                    (!sq[0].startsWith("IfCast") || c.wasCast() || aboutToBeCast);
             return doXMath(Integer.parseInt(sq[isMyMain ? 1 : 2]), expr, c, ctb);
         }
 
@@ -2773,7 +2817,7 @@ public class AbilityUtils {
             int min = calculateAmount(c, sq[1], ctb);
             int max = calculateAmount(c, sq[2], ctb);
 
-            return MyRandom.getRandom().nextInt(1+max-min) + min;
+            return MyRandom.nextIntBetween(min, max);
         }
 
         // Count$ThisTurnCast <Valid>
@@ -3260,6 +3304,32 @@ public class AbilityUtils {
         sa.addSplicedCards(c);
     }
 
+    // moxgate patch 0020 PART 2: doXMath is the shared evaluator for every card-script SVar operator, and
+    // its arithmetic ran in plain int. A counter doubler ("SVar:X:ReplaceCount$CounterNum/Twice",
+    // used by Branching Evolution, Corpsejack Menace and friends) therefore wrapped once the running
+    // total passed Integer.MAX_VALUE/2, and ReplaceCounterEffect handed the resulting NEGATIVE count
+    // to the Guava multiset backing GameEntity.counters, which rejects negative counts and killed
+    // the game worker mid-resolution (br-20260918-l2e8ds: "count cannot be negative but was:
+    // -1539977152", reproduced exactly by XMathSaturatingArithmeticTest).
+    //
+    // This is the same saturation idiom patch 0040 applied to Card.addCounterInternal and the P/T
+    // summations; that patch clamped the counter ADD but not the arithmetic that computes the amount
+    // BEFORE the add, which is the gap br-20260918-l2e8ds walked through. Widening it to every
+    // operator rather than just Twice closes the class: the pinned cardsfolder has 166 scripts on
+    // /Twice, 183 on /Times and 9 on /Thrice, any of which can be driven past the int bounds.
+    //
+    // Saturation only engages outside [Integer.MIN_VALUE, Integer.MAX_VALUE], so every ordinary
+    // board computes exactly what it did before.
+    private static int saturateToInt(final long total) {
+        if (total > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (total < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) total;
+    }
+
     public static int doXMath(final int num, final String operators, final Card c, CardTraitBase ctb) {
         if (operators == null || operators.equals("none")) {
             return num;
@@ -3277,15 +3347,15 @@ public class AbilityUtils {
         }
 
         if (s[0].contains("Plus")) {
-            return num + secondaryNum;
+            return saturateToInt((long) num + secondaryNum);
         } else if (s[0].contains("NMinus")) {
-            return secondaryNum - num;
+            return saturateToInt((long) secondaryNum - num);
         } else if (s[0].contains("Minus")) {
-            return num - secondaryNum;
+            return saturateToInt((long) num - secondaryNum);
         } else if (s[0].contains("Twice")) {
-            return num * 2;
+            return saturateToInt((long) num * 2);
         } else if (s[0].contains("Thrice")) {
-            return num * 3;
+            return saturateToInt((long) num * 3);
         } else if (s[0].contains("HalfUp")) {
             return (int) Math.ceil(num / 2.0);
         } else if (s[0].contains("HalfDown")) {
@@ -3295,11 +3365,11 @@ public class AbilityUtils {
         } else if (s[0].contains("ThirdDown")) {
             return (int) Math.floor(num / 3.0);
         } else if (s[0].contains("Negative")) {
-            return num * -1;
+            return saturateToInt((long) num * -1);
         } else if (s[0].contains("Times")) {
-            return num * secondaryNum;
+            return saturateToInt((long) num * secondaryNum);
         } else if (s[0].contains("Pow")) {
-            return (int) Math.pow(num, secondaryNum);
+            return saturateToInt((long) Math.pow(num, secondaryNum));
         } else if (s[0].contains("DivideEvenlyUp")) {
             if (secondaryNum == 0) {
                 return 0;
@@ -3316,7 +3386,7 @@ public class AbilityUtils {
             }
             return num % secondaryNum;
         } else if (s[0].contains("Abs")) {
-            return Math.abs(num);
+            return saturateToInt(Math.abs((long) num));
         } else if (s[0].contains("LimitMax")) {
             if (num < secondaryNum) {
                 return num;
