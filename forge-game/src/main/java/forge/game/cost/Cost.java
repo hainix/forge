@@ -21,6 +21,7 @@ import com.google.common.collect.Lists;
 import forge.card.CardType;
 import forge.card.mana.ManaCost;
 import forge.game.CardTraitBase;
+import forge.game.RefusalReasonSink;
 import forge.game.card.Card;
 import forge.game.card.CounterEnumType;
 import forge.game.card.CounterType;
@@ -980,6 +981,10 @@ public class Cost implements Serializable {
     }
 
     public void mergeTo(Cost source, int amt, final SpellAbility sa) {
+        // moxgate 0141: a multiplied cost is at most MANA_PER_ACTIVATION (1,000) copies of its unit. The loop below runs once per
+        // copy and the generic amount grows with it: a cumulative upkeep of an age count at 2^31 - 1 was billions of passes and
+        // a billion-mana cost (r3 OOM 2026-11-27). Pure (it runs in probes); the game-log row is SacrificeEffect's.
+        amt = forge.game.EngineLimits.costCopies(amt);
         // multiply to create the full cost
         if (amt > 1) {
             // to double itself we need to work on a copy
@@ -991,6 +996,20 @@ public class Cost implements Serializable {
         }
         // combine costs (these shouldn't mix together)
         this.add(source, false, sa);
+    }
+
+    private static String mergedMaxWaterbend(final String old, final String added) {
+        if (old == null) {
+            return added;
+        }
+        if (added == null) {
+            return old;
+        }
+        try {
+            return String.valueOf(Integer.parseInt(old) + Integer.parseInt(added));
+        } catch (final NumberFormatException e) {
+            return added;
+        }
     }
 
     public Cost add(Cost cost1) {
@@ -1017,8 +1036,10 @@ public class Cost implements Serializable {
                 } else {
                     costParts.add(0, new CostPartMana(manaCost.toManaCost(), null));
                 }
-                // a cost increase does not change how much of a waterbend cost can be paid by tapping
-                getCostMana().setMaxWaterbend(mPart.getMaxWaterbend() != null ? mPart.getMaxWaterbend() : mPartOld.getMaxWaterbend());
+                // moxgate 0080 (r6 M5): keep the waterbend cap of either side (a later mana-only part used to overwrite it
+                // with null, so the AI overtapped); two waterbend parts cap at the sum. (Upstream 2.0.16 covers the null case
+                // only: it keeps the old cap when the added part has none, but the added cap still replaces the old one.)
+                getCostMana().setMaxWaterbend(mergedMaxWaterbend(mPartOld.getMaxWaterbend(), mPart.getMaxWaterbend()));
             } else if (part instanceof CostPutCounter || (mergeAdditional && // below usually not desired because they're from different causes
                     (part instanceof CostDiscard || part instanceof CostDraw ||
                     part instanceof CostAddMana || part instanceof CostPayLife ||
@@ -1035,7 +1056,7 @@ public class Cost implements Serializable {
                             part.getType().equals(other.getType()) &&
                             StringUtils.isNumeric(part.getAmount()) &&
                             otherAmount != null) {
-                        String amount = String.valueOf(part.convertAmount() + otherAmount);
+                        String amount = String.valueOf(forge.game.EngineLimits.saturatingPlus(part.convertAmount(), otherAmount)); // moxgate 0141: saturating, never wraps negative
                         if (part instanceof CostPutCounter) { // CR 606.5 path for Carth
                             if (other instanceof CostPutCounter && ((CostPutCounter)other).getCounter().equals(((CostPutCounter) part).getCounter())) {
                                 costParts.add(new CostPutCounter(amount, ((CostPutCounter) part).getCounter(), part.getType(), part.getTypeDescription()));
@@ -1091,8 +1112,9 @@ public class Cost implements Serializable {
 
     public boolean canPay(SpellAbility sa, Player payer, final boolean effect) {
         for (final CostPart part : this.getCostParts()) {
+            final int mark = RefusalReasonSink.mark();
             if (!part.canPay(sa, payer, effect)) {
-                return false;
+                return RefusalReasonSink.noSince(mark, "costPart", sa.getHostCard(), "part", part.getClass().getSimpleName());
             }
         }
 

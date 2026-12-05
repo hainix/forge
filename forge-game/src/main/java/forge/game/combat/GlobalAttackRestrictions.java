@@ -1,5 +1,7 @@
 package forge.game.combat;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -9,6 +11,7 @@ import forge.game.Game;
 import forge.game.GameEntity;
 import forge.game.card.Card;
 import forge.game.player.Player;
+import forge.game.staticability.StaticAbility;
 import forge.game.staticability.StaticAbilityAttackRestrict;
 import forge.util.collect.FCollectionView;
 
@@ -16,9 +19,17 @@ public class GlobalAttackRestrictions {
 
     private final Integer max;
     private final Map<GameEntity, Integer> defenderMax;
-    private GlobalAttackRestrictions(final Integer max, final Map<GameEntity, Integer> defenderMax) {
+    private final List<StaticAbility> restrictingStatics;
+    private GlobalAttackRestrictions(final Integer max, final Map<GameEntity, Integer> defenderMax,
+            final List<StaticAbility> restrictingStatics) {
         this.max = max;
         this.defenderMax = defenderMax;
+        this.restrictingStatics = restrictingStatics;
+    }
+
+    /** Every AttackRestrict static that contributed to the limits above (global and per defender). */
+    public List<StaticAbility> getRestrictingStatics() {
+        return restrictingStatics;
     }
 
     public Integer getMax() {
@@ -59,10 +70,11 @@ public class GlobalAttackRestrictions {
         final Map<GameEntity, Integer> defenderMax = Maps.newHashMapWithExpectedSize(possibleDefenders.size());
         final Game game = attackingPlayer.getGame();
 
-        Integer max = StaticAbilityAttackRestrict.globalAttackRestrict(game);
+        final List<StaticAbility> statics = new ArrayList<>();
+        Integer max = StaticAbilityAttackRestrict.globalAttackRestrict(game, statics);
 
         for (final GameEntity defender : possibleDefenders) {
-            final Integer defMax = StaticAbilityAttackRestrict.attackRestrictNum(defender);
+            final Integer defMax = StaticAbilityAttackRestrict.attackRestrictNum(defender, statics);
             if (defMax != null) {
                 defenderMax.put(defender, defMax);
             }
@@ -72,6 +84,6 @@ public class GlobalAttackRestrictions {
             max = Math.min(Objects.requireNonNullElse(max, Integer.MAX_VALUE), defenderMax.values().stream().mapToInt(Integer::intValue).sum());
         }
 
-        return new GlobalAttackRestrictions(max, defenderMax);
+        return new GlobalAttackRestrictions(max, defenderMax, statics);
     }
 }

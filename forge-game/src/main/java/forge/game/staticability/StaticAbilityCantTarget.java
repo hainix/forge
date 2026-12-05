@@ -25,6 +25,7 @@ import com.google.common.collect.Lists;
 
 import forge.game.Game;
 import forge.game.GameEntity;
+import forge.game.RefusalReasonSink;
 import forge.game.ability.ApiType;
 import forge.game.card.Card;
 import forge.game.keyword.Keyword;
@@ -43,6 +44,8 @@ public class StaticAbilityCantTarget {
                 }
 
                 if (applyCantTargetAbility(stAb, entity, spellAbility)) {
+                    RefusalReasonSink.note("cantTarget", stAb.getHostCard(), stAb,
+                            "keyword", stAb.getKeyword() == null ? "" : stAb.getKeyword().getKeyword().name());
                     return stAb;
                 }
             }

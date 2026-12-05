@@ -9,6 +9,11 @@ import forge.game.zone.ZoneType;
 public class StaticAbilityAttackRestrict {
 
     static public Integer globalAttackRestrict(Game game) {
+        return globalAttackRestrict(game, null);
+    }
+
+    /** As above; every contributing static is also added to {@code statics} when it is not null. */
+    static public Integer globalAttackRestrict(Game game, java.util.List<StaticAbility> statics) {
         Integer max = null;
         for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
@@ -18,6 +23,9 @@ public class StaticAbilityAttackRestrict {
                 }
                 int stMax = AbilityUtils.calculateAmount(stAb.getHostCard(),
                         stAb.getParamOrDefault("MaxAttackers", "1"), stAb);
+                if (statics != null) {
+                    statics.add(stAb);
+                }
                 if (null == max || stMax < max) {
                     max = stMax;
                 }
@@ -27,6 +35,11 @@ public class StaticAbilityAttackRestrict {
     }
 
     static public Integer attackRestrictNum(GameEntity defender) {
+        return attackRestrictNum(defender, null);
+    }
+
+    /** As above; every contributing static is also added to {@code statics} when it is not null. */
+    static public Integer attackRestrictNum(GameEntity defender, java.util.List<StaticAbility> statics) {
         final Game game = defender.getGame();
         Integer num = null;
         for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
@@ -38,6 +51,9 @@ public class StaticAbilityAttackRestrict {
                 if (attackRestrict(stAb, defender)) {
                     int stNum = AbilityUtils.calculateAmount(stAb.getHostCard(),
                             stAb.getParamOrDefault("MaxAttackers", "1"), stAb);
+                    if (statics != null) {
+                        statics.add(stAb);
+                    }
                     if (null == num || stNum < num) {
                         num = stNum;
                     }

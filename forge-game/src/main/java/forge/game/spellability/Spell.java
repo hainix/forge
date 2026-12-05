@@ -24,6 +24,7 @@ import forge.game.card.CardCopyService;
 
 import forge.card.CardStateName;
 import forge.game.Game;
+import forge.game.RefusalReasonSink;
 import forge.game.ability.AbilityKey;
 import forge.game.card.Card;
 import forge.game.card.CardFactory;
@@ -76,11 +77,13 @@ public abstract class Spell extends SpellAbility implements java.io.Serializable
     public Card canPlayFromHost() {
         Card card = this.getHostCard();
         if (card.isInPlay()) {
+            RefusalReasonSink.no("inPlay", card);
             return null;
         }
 
         // CR 118.6 cost is unpayable
         if (!isCastFromPlayEffect() && getPayCosts().hasManaCost() && getPayCosts().getCostMana().getMana().isNoCost()) {
+            RefusalReasonSink.no("unpayableCost", card);
             return null;
         }
 
@@ -94,6 +97,7 @@ public abstract class Spell extends SpellAbility implements java.io.Serializable
 
         final Game game = activator.getGame();
         if (game.getStack().isSplitSecondOnStack()) {
+            RefusalReasonSink.no("splitSecond", card);
             return null;
         }
 

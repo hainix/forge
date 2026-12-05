@@ -18,6 +18,7 @@
 package forge.game.spellability;
 
 import forge.game.Game;
+import forge.game.RefusalReasonSink;
 import forge.game.card.Card;
 import forge.game.cost.Cost;
 import forge.game.cost.CostPayment;
@@ -73,7 +74,7 @@ public abstract class AbilityActivated extends SpellAbility implements Cloneable
     public boolean canPlay() {
         // CR 118.6 cost is unpayable
         if (getPayCosts().hasManaCost() && getPayCosts().getCostMana().getManaCostFor(this).isNoCost()) {
-            return false;
+            return RefusalReasonSink.no("unpayableCost", getHostCard());
         }
 
         Player player = getActivatingPlayer();
@@ -83,16 +84,16 @@ public abstract class AbilityActivated extends SpellAbility implements Cloneable
         
         final Game game = player.getGame();
         if (game.getStack().isSplitSecondOnStack() && !this.isManaAbility()) {
-            return false;
+            return RefusalReasonSink.no("splitSecond", getHostCard());
         }
 
         final Card c = this.getHostCard();
 
         if (isSuppressed()) {
-            return false;
+            return RefusalReasonSink.no("suppressed", c);
         }
         if (c.isDetained()) {
-            return false;
+            return RefusalReasonSink.no("detained", c);
         }
 
         if (!getRestrictions().canPlay(c, this)) {

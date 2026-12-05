@@ -22,9 +22,9 @@ import org.apache.commons.lang3.tuple.Pair;
 
 import forge.game.Game;
 import forge.game.GameEntity;
+import forge.game.RefusalReasonSink;
 import forge.game.ability.AbilityUtils;
 import forge.game.card.Card;
-import forge.game.card.CardCollection;
 import forge.game.cost.Cost;
 import forge.game.keyword.Keyword;
 import forge.game.player.Player;
@@ -35,29 +35,54 @@ import forge.game.zone.ZoneType;
  */
 public class StaticAbilityCantAttackBlock {
 
+    // moxgate 0077: see StaticModeIndex.
+    private static final StaticModeIndex.Spec CANT_ATTACK_SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.CantAttack);
+    private static final StaticModeIndex.Spec CAN_ATTACK_DEFENDER_SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.CanAttackDefender);
+    private static final StaticModeIndex.Spec CANT_BLOCK_SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.CantBlock);
+    private static final StaticModeIndex.Spec CANT_BLOCK_BY_SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.CantBlockBy);
+    private static final StaticModeIndex.Spec MIN_MAX_BLOCKER_SOURCES =
+            new StaticModeIndex.Spec(ZoneType.STATIC_ABILITIES_SOURCE_ZONES, StaticAbilityMode.MinMaxBlocker);
+
     public static boolean cantAttack(final Card attacker, final GameEntity defender) {
         // Keywords
         // replace with Static Ability if able
         if (attacker.hasKeyword("CARDNAME can't attack.") || attacker.hasKeyword("CARDNAME can't attack or block.")) {
+            RefusalReasonSink.note("cantAttack", attacker, null, "why", "keyword");
             return true;
         }
 
         if (attacker.isDetained()) {
+            RefusalReasonSink.note("cantAttack", attacker, null, "why", "detained");
             return true;
         }
 
-        for (final Card ca : attacker.getGame().getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+        // moxgate (hookfacts): a note tags the printed Defender keyword (keyword=DEFENDER), and an exhaustive sink
+        // keeps scanning so the host can name a binding OTHER than the creature's own Defender; the answer is the same.
+        boolean barred = false;
+        for (final Card ca : StaticModeIndex.sources(attacker.getGame(), CANT_ATTACK_SOURCES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.CantAttack)) {
                     continue;
                 }
 
                 if (applyCantAttackAbility(stAb, attacker, defender)) {
-                    return true;
+                    if (stAb.isKeyword(Keyword.DEFENDER)) {
+                        RefusalReasonSink.note("cantAttack", stAb.getHostCard(), stAb, "why", "static", "keyword", "DEFENDER");
+                    } else {
+                        RefusalReasonSink.note("cantAttack", stAb.getHostCard(), stAb, "why", "static");
+                    }
+                    if (!RefusalReasonSink.exhaustive()) {
+                        return true;
+                    }
+                    barred = true;
                 }
             }
         }
-        return false;
+        return barred;
     }
 
     /**
@@ -125,7 +150,7 @@ public class StaticAbilityCantAttackBlock {
     }
 
     public static boolean canAttackDefender(final Card card, final GameEntity target) {
-        for (final Card ca : card.getGame().getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+        for (final Card ca : StaticModeIndex.sources(card.getGame(), CAN_ATTACK_DEFENDER_SOURCES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.CanAttackDefender)) {
                     continue;
@@ -153,17 +178,17 @@ public class StaticAbilityCantAttackBlock {
 
     public static boolean cantBlock(final Card blocker) {
         if (blocker.isDetained()) {
+            RefusalReasonSink.note("cantBlock", blocker, null, "why", "detained");
             return true;
         }
 
-        CardCollection list = new CardCollection(blocker);
-        list.addAll(blocker.getGame().getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES));
-        for (final Card ca : list) {
+        for (final Card ca : StaticModeIndex.sourcesFirst(blocker.getGame(), CANT_BLOCK_SOURCES, blocker)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.CantBlock)) {
                     continue;
                 }
                 if (applyCantBlockAbility(stAb, blocker)) {
+                    RefusalReasonSink.note("cantBlock", stAb.getHostCard(), stAb, "why", "static");
                     return true;
                 }
             }
@@ -206,17 +231,14 @@ public class StaticAbilityCantAttackBlock {
 
     public static boolean cantBlockBy(final Card attacker, final Card blocker) {
         // add attacker and blocker first in case of LKI
-        CardCollection list = new CardCollection(attacker);
-        if (blocker != null) {
-            list.add(blocker);
-        }
-        list.addAll(attacker.getGame().getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES));
-        for (final Card ca : list) {
+        for (final Card ca : StaticModeIndex.sourcesFirst(attacker.getGame(), CANT_BLOCK_BY_SOURCES, attacker, blocker)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.CantBlockBy)) {
                     continue;
                 }
                 if (applyCantBlockByAbility(stAb, attacker, blocker)) {
+                    RefusalReasonSink.note("cantBlockBy", stAb.getHostCard(), stAb, "keyword",
+                            stAb.getKeyword() == null ? "" : stAb.getKeyword().getKeyword().name());
                     return true;
                 }
             }
@@ -266,7 +288,14 @@ public class StaticAbilityCantAttackBlock {
         if (!stAb.matchesValidParam("ValidBlockerRelative", blocker, attacker)) {
             return false;
         }
-        if (blocker == null || !stAb.matchesValidParam("ValidDefender", blocker.getController())) {
+        // "defending player" is the player this attacker attacks (CR 805.10e), not the blocker's controller:
+        // they differ when a Two-Headed Giant teammate blocks.
+        Player defending = blocker == null ? null : blocker.getController();
+        final forge.game.combat.Combat combat = blocker == null ? null : blocker.getGame().getCombat();
+        if (combat != null && combat.isAttacking(attacker) && combat.getDefenderPlayerByAttacker(attacker) != null) {
+            defending = combat.getDefenderPlayerByAttacker(attacker);
+        }
+        if (blocker == null || !stAb.matchesValidParam("ValidDefender", defending)) {
             return false;
         }
         if (stAb.isKeyword(Keyword.LANDWALK)) {
@@ -428,20 +457,36 @@ public class StaticAbilityCantAttackBlock {
     }
 
     public static Pair<Integer, Integer> getMinMaxBlocker(final Card attacker, final Player defender) {
-        MutablePair<Integer, Integer> result = MutablePair.of(1, Integer.MAX_VALUE);
-
-        if (attacker.hasKeyword(Keyword.MENACE)) {
-            result.setLeft(2);
-        }
-
+        final java.util.List<StaticAbility> minMax = new java.util.ArrayList<>();
         final Game game = attacker.getGame();
-        for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+        for (final Card ca : StaticModeIndex.sources(game, MIN_MAX_BLOCKER_SOURCES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
                 if (!stAb.checkConditions(StaticAbilityMode.MinMaxBlocker)) {
                     continue;
                 }
-                applyMinMaxBlockerAbility(stAb, attacker, defender, result);
+                minMax.add(stAb);
             }
+        }
+        return getMinMaxBlocker(attacker, defender, minMax);
+    }
+
+    /**
+     * The same block-count bounds over a caller-supplied list of the board's {@code MinMaxBlocker}
+     * statics, so a caller asking about many attackers scans the board once. With a
+     * {@link RefusalReasonSink} open it records, as facts, the Menace floor ({@code menace}) and every
+     * static that set the minimum ({@code minBlockers}) or maximum ({@code maxBlockers}).
+     */
+    public static Pair<Integer, Integer> getMinMaxBlocker(final Card attacker, final Player defender,
+            final Iterable<StaticAbility> minMaxStatics) {
+        MutablePair<Integer, Integer> result = MutablePair.of(1, Integer.MAX_VALUE);
+
+        if (attacker.hasKeyword(Keyword.MENACE)) {
+            result.setLeft(2);
+            RefusalReasonSink.info("menace", attacker, null);
+        }
+
+        for (final StaticAbility stAb : minMaxStatics) {
+            applyMinMaxBlockerAbility(stAb, attacker, defender, result);
         }
         return result;
     }
@@ -460,10 +505,12 @@ public class StaticAbilityCantAttackBlock {
             } else {
                 result.setLeft(AbilityUtils.calculateAmount(stAb.getHostCard(), stAb.getParam("Min"), stAb));
             }
+            RefusalReasonSink.info("minBlockers", stAb.getHostCard(), stAb, "min", String.valueOf(result.getLeft()));
         }
 
         if (stAb.hasParam("Max")) {
             result.setRight(AbilityUtils.calculateAmount(stAb.getHostCard(), stAb.getParam("Max"), stAb));
+            RefusalReasonSink.info("maxBlockers", stAb.getHostCard(), stAb, "max", String.valueOf(result.getRight()));
         }
     }
 
