@@ -130,6 +130,12 @@ public class ComputerUtilCombat {
      */
     public static int getTotalFirstStrikeBlockPower(final Card attacker, final Player player) {
         List<Card> list = player.getCreaturesInPlay();
+        // moxgate 2HG stage 4: a giant's partner blocks for it too
+        if (isGiantHead(player)) {
+            for (final Player mate : player.getTeamMates(false)) {
+                list.addAll(mate.getCreaturesInPlay());
+            }
+        }
         list = CardLists.filter(list, c -> (c.hasFirstStrike() || c.hasDoubleStrike()) && CombatUtil.canBlock(attacker, c));
 
         return totalFirstStrikeDamageOfBlockers(attacker, list);
@@ -281,6 +287,40 @@ public class ComputerUtilCombat {
      *            a {@link forge.game.combat.Combat} object.
      * @return a boolean.
      */
+    /**
+     * moxgate 2HG stage 4: is {@code p} a head of a Two-Headed Giant team (the team shares ONE life total and one shared turn)?
+     * The AI changes below are all gated on this, so every other mode, Archenemy included, plays byte-identically.
+     */
+    public static boolean isGiantHead(final Player p) {
+        if (p == null || p.getGame() == null || p.getTeam() < 0) {
+            return false;
+        }
+        return p.getGame().getRules().isSharedTeamFate(); // the TwoHeadedGiant variant alone (Archenemy shares turns, not life)
+    }
+
+    /** moxgate 2HG stage 4: {@code p} followed by its in-game teammates when {@code p} is a giant head, else just {@code p}. */
+    public static List<Player> blockingTeam(final Player p) {
+        final List<Player> out = Lists.newArrayList();
+        out.add(p);
+        if (isGiantHead(p)) {
+            out.addAll(p.getTeamMates(false));
+        }
+        return out;
+    }
+
+    /**
+     * The attackers whose damage reaches {@code ai}'s life or poison: those aimed at it and, when its team shares that pool, those aimed
+     * at its teammates (CR 810.4). Upstream's own helper, moxgate-adjusted to walk the FATE team ({@code getSharedFateTeam}, the
+     * TwoHeadedGiant variant alone), so Archenemy's heroes (shared turns, separate life) count only what is aimed at themselves.
+     */
+    private static List<Card> attackersOfTeam(final Player ai, final Combat combat) {
+        final CardCollection attackers = new CardCollection();
+        for (final Player p : ai.getSharedFateTeam()) {
+            attackers.addAll(combat.getAttackersOf(p));
+        }
+        return attackers;
+    }
+
     public static boolean wouldLoseLife(final Player ai, final Combat combat) {
         return lifeThatWouldRemain(ai, combat) < ai.getLife();
     }
@@ -365,22 +405,15 @@ public class ComputerUtilCombat {
         return ai.getPoisonCounters() + poison;
     }
 
-    /** The attackers whose damage reaches this player's life total: those attacking them, and in Two-Headed Giant those attacking a teammate (CR 810.4). */
-    private static List<Card> attackersOfTeam(final Player ai, final Combat combat) {
-        final CardCollection attackers = new CardCollection();
-        for (final Player p : ai.getSharedTeam()) {
-            attackers.addAll(combat.getAttackersOf(p));
-        }
-        return attackers;
-    }
-
     public static List<Card> getLifeThreateningCommanders(final Player ai, final Combat combat) {
         List<Card> res = Lists.newArrayList();
+        // Moxgate: the loss threshold is a game rule (21, or 16 in Pauper Commander), not a constant.
+        final int commanderLethal = ai.getGame().getRules().getCommanderDamageThreshold();
         for (Card c : combat.getAttackersOf(ai)) {
             if (c.isCommander()) {
                 CardCollection blockers = combat.getBlockers(c);
                 int currentCommanderDamage = ai.getCommanderDamage(c);
-                if (currentCommanderDamage >= 21) {
+                if (currentCommanderDamage >= commanderLethal) {
                     // if a loss gets delayed there's no point to check for more
                     return Collections.emptyList();
                 }
@@ -392,7 +425,7 @@ public class ComputerUtilCombat {
                 } else if (blockers.isEmpty()) {
                     currentCommanderDamage += damageIfUnblocked(c, ai, combat, false);
                 }
-                if (currentCommanderDamage >= 21) {
+                if (currentCommanderDamage >= commanderLethal) {
                     res.add(c);
                 }
             }
@@ -414,7 +447,7 @@ public class ComputerUtilCombat {
     }
     public static boolean lifeInDanger(final Player ai, final Combat combat, final int payment) {
         // life in danger only cares about the player's life. Not Planeswalkers' life
-        if (ai.cantLose() || combat == null || ai.sharesTeamWith(combat.getAttackingPlayer())) {
+        if (ai.cantLose() || combat == null || combat.getAttackingPlayers().contains(ai)) {
             return false;
         }
 
@@ -459,7 +492,8 @@ public class ComputerUtilCombat {
             }
         }
 
-        if (resultingPoison(ai, combat) > Math.max(7, ai.getPoisonCounters())) {
+        // moxgate 2HG stage 4: three below the game's loss threshold (7 of 10, 12 of a giant team's 15)
+        if (resultingPoison(ai, combat) > Math.max(ai.getGame().getRules().getPoisonCountersToLose() - 3, ai.getPoisonCounters())) {
             return true;
         }
 
@@ -2185,19 +2219,39 @@ public class ComputerUtilCombat {
             killDamage = 1;
         }
 
-        for (int i = 1; i <= maxDamage; i++) {
-            if (noPrevention) {
-                if (c.staticReplaceDamage(i, source, isCombat) >= killDamage) {
-                    return i;
-                }
-            } else {
-                if (predictDamageTo(c, i, source, isCombat) >= killDamage) {
-                    return i;
+        // moxgate 0145: maxDamage and the toughness are game numbers (up to 2^31). Up to the repeat limit each damage is
+        // tried one point at a time, exactly as before. Past it the damage that kills is found by halving (damage dealt
+        // never shrinks as the amount grows), after one look at maxDamage itself: damage that cannot kill even then
+        // (protection, prevention) answers "not enough" at once instead of after maxDamage passes.
+        final int linear = Math.min(maxDamage, forge.game.EngineLimits.REPEATS_PER_EFFECT);
+        for (int i = 1; i <= linear; i++) {
+            if (damageKills(c, i, source, isCombat, noPrevention, killDamage)) {
+                return i;
+            }
+        }
+        if (maxDamage > linear && damageKills(c, maxDamage, source, isCombat, noPrevention, killDamage)) {
+            int lo = linear + 1; // the answer is in [lo, hi]
+            int hi = maxDamage;
+            while (lo < hi) {
+                final int mid = lo + (hi - lo) / 2;
+                if (damageKills(c, mid, source, isCombat, noPrevention, killDamage)) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
                 }
             }
+            return lo;
         }
 
         return maxDamage + 1;
+    }
+
+    // moxgate 0145: the test getEnoughDamageToKill's loop body made, as it was.
+    private static boolean damageKills(final Card c, final int damage, final Card source, final boolean isCombat, final boolean noPrevention, final int killDamage) {
+        if (noPrevention) {
+            return c.staticReplaceDamage(damage, source, isCombat) >= killDamage;
+        }
+        return predictDamageTo(c, damage, source, isCombat) >= killDamage;
     }
 
     // the amount of damage needed to kill the creature (for AI)
@@ -2258,10 +2312,48 @@ public class ComputerUtilCombat {
         int restDamage = damage;
 
         restDamage = target.staticReplaceDamage(restDamage, source, isCombat);
+        if (restDamage > 0 && target instanceof Player && isDamageRedirectedAwayFrom((Player) target, source, isCombat)) {
+            return 0;
+        }
         restDamage = target.staticDamagePrevention(restDamage, possiblePrevention, source, isCombat,
                 isCombat ? isCombatDamagePreventedThisTurnCached(target.getGame()) : null);
 
         return restDamage;
+    }
+
+    /**
+     * moxgate 0067 (br-20261205-xtqo8e): does a DamageDone replacement send ALL of {@code player}'s damage elsewhere? An
+     * overriding ability that is a ReplaceEffect on {@code Affected} ("all damage that would be dealt to you is dealt to
+     * equipped/enchanted creature instead": Pariah, Pariah's Shield, Palisade Giant...) changes the damage's recipient, so the
+     * player takes none. Stock {@code staticDamagePrevention} only reads Prevent/PreventionEffect and ReplaceDamage, so the AI
+     * kept attacking a player whose every point was redirected. Class-level: no card names, and an optional replacement is
+     * not counted (its controller may decline).
+     */
+    private static boolean isDamageRedirectedAwayFrom(final Player player, final Card source, final boolean isCombat) {
+        final Game game = player.getGame();
+        for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+            for (final ReplacementEffect re : ca.getReplacementEffects()) {
+                if (!re.getMode().equals(ReplacementType.DamageDone) || re.hasParam("Prevent") || re.hasParam("PreventionEffect")
+                        || re.hasParam("Optional")) {
+                    continue;
+                }
+                final SpellAbility repSA = re.ensureAbility();
+                if (repSA == null || repSA.getApi() != ApiType.ReplaceEffect || !"Affected".equals(repSA.getParam("VarName"))) {
+                    continue;
+                }
+                if (!re.zonesCheck(game.getZoneOf(ca)) || !re.requirementsCheck(game)) {
+                    continue;
+                }
+                if (!re.matchesValidParam("ValidSource", source) || !re.matchesValidParam("ValidTarget", player)) {
+                    continue;
+                }
+                if (re.hasParam("IsCombat") && re.getParam("IsCombat").equals("True") != isCombat) {
+                    continue;
+                }
+                return true;
+            }
+        }
+        return false;
     }
 
     // cached per AI decision (AiCache is cleared in chooseSpellAbilityToPlay);
