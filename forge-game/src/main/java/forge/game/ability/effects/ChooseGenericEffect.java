@@ -60,7 +60,18 @@ public class ChooseGenericEffect extends SpellAbilityEffect {
         }
         if (changeZoneTable) sa.setChangeZoneTable(new CardZoneTable());
 
+        boolean firstChooser = true;
         for (Player p : getDefinedPlayersOrTargeted(sa)) {
+            // Moxgate: the ability's own Condition gates the WHOLE choice, but it was read once, before the first
+            // chooser. "Any opponent may have you put that card into your graveyard" (Sin Prodder, Distant
+            // Memories) loops every opponent, and an earlier opponent's "Yes" already moved the card and cleared
+            // the imprint, so a later chooser was asked about a card that is gone (and the AI's SinProdder logic
+            // dereferenced the empty imprint list: NoSuchElementException). Re-read the condition before each
+            // further chooser: once there is nothing left to choose about, the instruction is done (CR 608.2b).
+            if (!firstChooser && !sa.metConditions()) {
+                break;
+            }
+            firstChooser = false;
             if (!p.isInGame()) {
                 p = getNewChooser(sa, p);
             }

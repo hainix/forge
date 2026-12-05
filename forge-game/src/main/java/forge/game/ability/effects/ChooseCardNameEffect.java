@@ -109,7 +109,7 @@ public class ChooseCardNameEffect extends SpellAbilityEffect {
                             if (v.contains("ManaCost=Equipped")) {
                                 String s = host.getEquipping().getManaCost().getShortString();
                                 v = v.replace("=Equipped", s);
-                            } else if (v.contains("ManaCost=Imprinted")) {
+                            } else if (v.contains("ManaCost=Imprinted") && host.hasImprintedCard()) {
                                 String s = host.getImprintedCards().getFirst().getManaCost().getShortString();
                                 v = v.replace("=Imprinted", s);
                             }

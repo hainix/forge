@@ -77,7 +77,34 @@ public class ChooseGenericAi extends SpellAbilityAi {
         if (ComputerUtilAbility.getAbilitySourceName(sa).equals("Deathmist Raptor")) {
             return new AiAbilityDecision(100, AiPlayDecision.WillPlay);
         }
+        // Moxgate: a GenericChoice that targets and whose every choice is a boon counter on that target has no AILogic,
+        // so nothing ever picked its target and the trigger was dropped silently (Inspirit, Flagship Vessel). Aim it
+        // at the best permanent the AI controls.
+        if (!sa.hasParam("AILogic") && sa.usesTargeting() && onlyBoonCounterChoices(sa)) {
+            final forge.game.card.CardCollection mine = forge.game.card.CardLists.filter(
+                    aiPlayer.getCardsIn(ZoneType.Battlefield), sa::canTarget);
+            if (!mine.isEmpty()) {
+                sa.resetTargets();
+                sa.getTargets().add(ComputerUtilCard.getBestAI(mine));
+                return new AiAbilityDecision(100, AiPlayDecision.WillPlay);
+            }
+        }
         return super.doTriggerNoCost(aiPlayer, sa, mandatory);
+    }
+
+    /** Every choice puts a non-curse counter (never -1/-1) on the ability's target. */
+    private static boolean onlyBoonCounterChoices(final SpellAbility sa) {
+        final List<AbilitySub> choices = sa.getAdditionalAbilityList("Choices");
+        if (choices.isEmpty()) {
+            return false;
+        }
+        for (final AbilitySub c : choices) {
+            if (c.getApi() != forge.game.ability.ApiType.PutCounter || c.hasParam("IsCurse")
+                    || !"Targeted".equals(c.getParam("Defined")) || "M1M1".equals(c.getParam("CounterType"))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     @Override
@@ -188,6 +215,10 @@ public class ChooseGenericAi extends SpellAbilityAi {
                 }
             }
 
+            // Moxgate: an earlier chooser's "Yes" may already have moved the revealed card and cleared the imprint.
+            if (host.getImprintedCards().isEmpty()) {
+                return allow != null ? allow : Aggregates.random(spells);
+            }
             Card imprinted = host.getImprintedCards().getFirst();
             int dmg = imprinted.getCMC();
             Player owner = imprinted.getOwner();
