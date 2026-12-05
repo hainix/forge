@@ -49,6 +49,7 @@ public final class CardType implements Comparable<CardType>, CardTypeView {
         Enchantment(true, "enchantments", "lblEnchantment"),
         Creature(true, "creatures", "lblCreature"),
         Dungeon(false, "dungeons", "lblDungeon"),
+        Identity(false, "identities", "lblIdentity"), // moxgate 0058: Treachery identity cards (CR 907), role = subtype
         Instant(false, "instants", "lblInstant"),
         Land(true, "lands", "lblLand"),
         Phenomenon(false, "phenomenons", "lblPhenomenon"),
@@ -212,21 +213,40 @@ public final class CardType implements Comparable<CardType>, CardTypeView {
         return changed;
     }
     public boolean addAll(final CardTypeView type) {
+        return addAll(type, true);
+    }
+    // moxgate patch: a non-sanitising variant for CardChangedType.applyChanges, which folds
+    // several ICardChangedType entries into one CardType IN TIMESTAMP ORDER and only wants the
+    // final result sanitised. Sanitising after EVERY entry (the public overload above) strips a
+    // subtype added by an OLDER entry before a LATER entry's own core-type change (e.g. Land ->
+    // Creature) has been folded in, because sanisfySubtypes() only keeps subtypes that match the
+    // CURRENT (still mid-merge) core types. See CardType.getTypeWithChanges, the only caller that
+    // should ever pass sanisfy=false.
+    boolean addAll(final CardTypeView type, final boolean sanisfy) {
         boolean changed = false;
         if (Iterables.addAll(coreTypes, type.getCoreTypes())) { changed = true; }
         if (Iterables.addAll(supertypes, type.getSupertypes())) { changed = true; }
         if (Iterables.addAll(subtypes, type.getSubtypes())) { changed = true; }
-        sanisfySubtypes();
+        if (sanisfy) {
+            sanisfySubtypes();
+        }
         return changed;
     }
 
     public boolean removeAll(final CardTypeView type) {
+        return removeAll(type, true);
+    }
+    // moxgate patch: see addAll(CardTypeView, boolean)'s doc -- same non-sanitising escape hatch,
+    // for the same caller.
+    boolean removeAll(final CardTypeView type, final boolean sanisfy) {
         boolean changed = false;
         if (coreTypes.removeAll(type.getCoreTypes())) { changed = true; }
         if (supertypes.removeAll(type.getSupertypes())) { changed = true; }
         if (subtypes.removeAll(type.getSubtypes())) { changed = true; }
         if (changed) {
-            sanisfySubtypes();
+            if (sanisfy) {
+                sanisfySubtypes();
+            }
             calculatedType = null;
             return true;
         }
@@ -653,10 +673,12 @@ public final class CardType implements Comparable<CardType>, CardTypeView {
         for (final ICardChangedType ct : changedCardTypes) {
             newType = ct.applyChanges(newType);
         }
-        // sanisfy subtypes
-        if (!newType.subtypes.isEmpty()) {
-            newType.sanisfySubtypes();
-        }
+        // moxgate patch: sanisfy unconditionally, not just when subtypes is non-empty. This is
+        // now the ONLY sanisfy in the whole per-entry merge above (CardChangedType.applyChanges
+        // uses the sanisfy=false escape hatch for every addAll/removeAll it calls), so it also
+        // has to do sanisfySubtypes()'s OTHER job: clearing allCreatureTypes when the merged
+        // result is no longer a creature, which runs even when subtypes is already empty.
+        newType.sanisfySubtypes();
         return newType;
     }
 
@@ -698,6 +720,9 @@ public final class CardType implements Comparable<CardType>, CardTypeView {
         }
         if (isPlane()) {
             allowedTypes = allowedTypes.or(CardType::isAPlanarType);
+        }
+        if (coreTypes.contains(CoreType.Identity)) {
+            allowedTypes = allowedTypes.or(Constant.IDENTITY_TYPES::contains);
         }
 
         subtypes.removeIf(allowedTypes.negate());
@@ -878,6 +903,8 @@ public final class CardType implements Comparable<CardType>, CardTypeView {
         public static final Set<String> DUNGEON_TYPES = Sets.newHashSet();
         public static final Set<String> BATTLE_TYPES = Sets.newHashSet();
         public static final Set<String> PLANAR_TYPES = Sets.newHashSet();
+        // moxgate 0058: the four roles of a Treachery identity card (CR 907.3): the subtypes an Identity may carry
+        public static final Set<String> IDENTITY_TYPES = Sets.newHashSet("Leader", "Guardian", "Assassin", "Traitor");
 
         public static final Set<String> MultiwordTypes = Sets.newHashSet();
 
@@ -932,6 +959,7 @@ public final class CardType implements Comparable<CardType>, CardTypeView {
             tmp.addAll(Constant.DUNGEON_TYPES);
             tmp.addAll(Constant.BATTLE_TYPES);
             tmp.addAll(Constant.PLANAR_TYPES);
+            tmp.addAll(Constant.IDENTITY_TYPES);
             sortedSubTypes = ImmutableList.copyOf(tmp);
         }
         return sortedSubTypes;

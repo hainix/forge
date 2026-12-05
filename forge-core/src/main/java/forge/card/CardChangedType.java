@@ -82,11 +82,22 @@ public record CardChangedType(CardTypeView addType, CardTypeView removeType, boo
                 newType.subtypes.removeIf(CardType::isAnEnchantmentType);
             }
         }
+        // moxgate patch (br-20260923-knq9ka, br-20260924-fuxpvf): this method folds ONE
+        // ICardChangedType entry into a CardType that CardType.getTypeWithChanges is still
+        // building up entry-by-entry, in timestamp order, across the whole changed-types list. The
+        // public addAll/removeAll(CardTypeView) sanisfy their result EVERY time they are called
+        // (CardType.sanisfySubtypes(), which drops any subtype the type's CURRENT core types don't
+        // allow -- e.g. every non-land subtype on a type that is still Land-only). Calling them
+        // here means an older entry's added subtype (Earthbend's Angel) gets sanisfied away while
+        // the merge is still mid-flight, before a LATER entry's own core-type change (Sigarda's
+        // Summons turning the land into a Creature) has been folded in -- so a legitimately
+        // finished result loses a subtype it should keep. Use the non-sanitising overloads instead
+        // and let CardType.getTypeWithChanges sanisfy once, after every entry has applied.
         if (removeType() != null) {
-            newType.removeAll(removeType());
+            newType.removeAll(removeType(), false);
         }
         if (addType() != null) {
-            newType.addAll(addType());
+            newType.addAll(addType(), false);
             if (addType().hasAllCreatureTypes()) {
                 newType.allCreatureTypes = true;
             }
