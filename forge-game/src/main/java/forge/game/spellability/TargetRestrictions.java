@@ -552,17 +552,21 @@ public class TargetRestrictions {
      * @return a int.
      */
     public final int getNumCandidates(final SpellAbility sa) {
-        int num = 0;
+        final List<GameEntity> all = getAllCandidates(sa);
+        int num = all.size();
         if (this.tgtZone.contains(ZoneType.Stack)) {
             for (final SpellAbilityStackInstance si : sa.getHostCard().getGame().getStack()) {
                 SpellAbility abilityOnStack = si.getSpellAbility();
+                // a spell is already counted through its card (getAllCandidates); only abilities are counted here
+                if (abilityOnStack.isSpell() && all.contains(abilityOnStack.getHostCard())) {
+                    continue;
+                }
                 if (sa.canTargetSpellAbility(abilityOnStack)) {
                     num++;
                 }
             }
         }
-        // TODO this may count some SA twice
-        return num + getAllCandidates(sa).size();
+        return num;
     }
 
     public final List<GameEntity> getAllCandidates(final SpellAbility sa) {
@@ -584,12 +588,31 @@ public class TargetRestrictions {
         }
 
         for (final Card c : game.getCardsIn(this.tgtZone)) {
-            if (sa.canTarget(c)) {
+            if (sa.canTarget(c) && stackSpellTargetable(sa, c)) {
                 candidates.add(c);
             }
         }
 
         return candidates;
+    }
+
+    /**
+     * A spell on the stack is targeted as its stack item, and target selection picks stack items with
+     * canTargetSpellAbility (TargetType, TargetValidTargeting, TargetsWithControllerProperty), which canTarget(Card) never
+     * reads: a "counter target spell that targets a permanent you control" counted every spell as a candidate. Any other
+     * card (or one on the stack with no spell of its own, mid-cast) is judged by canTarget alone.
+     */
+    private static boolean stackSpellTargetable(final SpellAbility sa, final Card c) {
+        if (!c.isInZone(ZoneType.Stack)) {
+            return true;
+        }
+        for (final SpellAbilityStackInstance si : c.getGame().getStack()) {
+            final SpellAbility onStack = si.getSpellAbility();
+            if (onStack.isSpell() && c.equals(onStack.getHostCard())) {
+                return sa.canTargetSpellAbility(onStack);
+            }
+        }
+        return true;
     }
 
     public final boolean isUniqueTargets() {
