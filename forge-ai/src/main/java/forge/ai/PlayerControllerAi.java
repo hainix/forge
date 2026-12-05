@@ -7,6 +7,7 @@ import forge.ai.ability.ProtectAi;
 import forge.ai.ability.PutStickerAi;
 import forge.ai.simulation.ComboPlan;
 import forge.ai.simulation.OpeningHand;
+import forge.card.CardRules;
 import forge.card.CardStateName;
 import forge.card.ColorSet;
 import forge.card.ICardFace;
@@ -307,6 +308,8 @@ public class PlayerControllerAi extends PlayerController {
     @Override
     public Map<Byte, Integer> specifyManaCombo(SpellAbility sa, ColorSet colorSet, int manaAmount, boolean different) {
         Map<Byte, Integer> result = new HashMap<>();
+        // moxgate 0145: manaAmount is a game number (up to 2^31) and each unit is a decision; one activation makes at most the limit
+        manaAmount = EngineLimits.mana(manaAmount);
         for (int i = 0; i < manaAmount; ++i) {
             Byte chosen = chooseColor("", sa, colorSet);
             result.merge(chosen, 1, Integer::sum);
@@ -462,7 +465,53 @@ public class PlayerControllerAi extends PlayerController {
 
     @Override
     public boolean confirmAction(SpellAbility sa, PlayerActionConfirmMode mode, String message, List<String> options, Card cardToShow, Map<String, Object> params) {
+        // moxgate (br-20261204-vicln5): the CR 903.9a ask (no option list; ChangeZoneEffect's own alt-destination ask always has two)
+        // for a commander sitting in exile that a registered delayed trigger is about to return (Vanish into Memory, Legion's
+        // Initiative, Semester's End, Flickerwisp...): taking the command zone only costs the AI its own flicker plus commander tax.
+        if (mode == PlayerActionConfirmMode.ChangeZoneToAltDestination && (options == null || options.isEmpty())
+                && sa != null && sa.getHostCard() != null && delayedReturnPending(sa.getHostCard())) {
+            return false;
+        }
         return getAi().confirmAction(sa, mode, message, params);
+    }
+
+    /** moxgate (br-20261204-vicln5): true if a registered delayed trigger remembers this exiled real commander (by card id; its
+     *  remembered objects are LKI copies) and its Execute chain, sub-abilities and nested delayed triggers included, puts a card
+     *  from exile onto the battlefield (ChangeZone or ChangeZoneAll; no Origin means anywhere). */
+    private static boolean delayedReturnPending(final Card commander) {
+        if (!commander.isRealCommander() || !commander.isInZone(ZoneType.Exile) || commander.getGame() == null) {
+            return false;
+        }
+        for (final Trigger t : commander.getGame().getTriggerHandler().getDelayedTriggers()) {
+            boolean remembers = false;
+            for (final Object o : t.getTriggerRemembered()) {
+                if (o instanceof Card c && c.getId() == commander.getId()) {
+                    remembers = true;
+                    break;
+                }
+            }
+            if (remembers && returnsFromExile(t.getOverridingAbility(), 0)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean returnsFromExile(final SpellAbility chain, final int depth) {
+        for (SpellAbility s = chain; s != null && depth < 4; s = s.getSubAbility()) {
+            final ApiType api = s.getApi();
+            if ((api == ApiType.ChangeZone || api == ApiType.ChangeZoneAll) && "Battlefield".equals(s.getParam("Destination"))) {
+                final String origin = s.getParam("Origin");
+                if (origin == null || Arrays.asList(origin.split(",")).contains("Exile")) {
+                    return true;
+                }
+            }
+            if ((api == ApiType.DelayedTrigger || api == ApiType.ImmediateTrigger) && s.hasAdditionalAbility("Execute")
+                    && returnsFromExile(s.getAdditionalAbility("Execute"), depth + 1)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -487,6 +536,11 @@ public class PlayerControllerAi extends PlayerController {
         //final Trigger regtrig = wrapper.getTrigger();
         if (wrapper.isMandatory()) {
             return true;
+        }
+        // moxgate patch 0086 (loops lane): the optional-trigger half of the AI run-away cap (an Ondu Spiritdancer
+        // copy trigger the AI accepts every time a token enters). Counted from the triggers it accepted this turn.
+        if (ComputerUtil.optionalTriggerCapReached(player, sa)) {
+            return false;
         }
         // Store/replace target choices more properly to get this SA cleared.
         TargetChoices tc = null;
@@ -765,10 +819,10 @@ public class PlayerControllerAi extends PlayerController {
     }
 
     @Override
-    public void playSpellAbilityNoStack(SpellAbility effectSA, boolean canSetupTargets) {
+    public boolean playSpellAbilityNoStack(SpellAbility effectSA, boolean canSetupTargets) {
         if (canSetupTargets)
             brains.doTrigger(effectSA, true); // first parameter does not matter, since return value won't be used
-        ComputerUtil.playNoStack(player, effectSA, getGame(), true);
+        return ComputerUtil.playNoStack(player, effectSA, getGame(), true);
     }
 
     @Override
@@ -856,8 +910,10 @@ public class PlayerControllerAi extends PlayerController {
 
     @Override
     public Integer chooseRollToModify(List<Integer> rolls) {
-        //TODO create AI logic for this
-        return Aggregates.random(rolls);
+        // moxgate 0086: the AI has no logic to pay a roll modification (payCostDuringRoll is always false), so it names no die:
+        // a random die every time made RollDiceEffect ask for ever (r1 runaway s3931, 2026-12-03). RollDiceEffect also stops
+        // re-offering a declined die, which covers any other controller.
+        return null;
     }
 
     @Override
@@ -946,6 +1002,10 @@ public class PlayerControllerAi extends PlayerController {
     @Override
     public void declareBlockers(Player defender, Combat combat) {
         brains.declareBlockersFor(defender, combat);
+        // moxgate 0086: the same repair a one-shot human declaration gets (CR 509.1b/c). The AI's requirement pass reads a
+        // requirement met by its FIRST blocker, so "must be blocked by <valid>" on a menace attacker left one blocker that the
+        // validity pass then removed: no block. Backs out illegal groups, then makes the groups the requirements need.
+        CombatUtil.repairBlocks(combat, defender);
         // CR 805.10d: an illegal team block is declared again, so drop this player's blocks rather than repeat it
         if (defender.getSharedTeam().size() > 1 && CombatUtil.validateTeamBlock(combat, defender) != null) {
             for (final Card blocker : CardLists.filterControlledBy(combat.getAllBlockers(), defender)) {
@@ -1717,7 +1777,9 @@ public class PlayerControllerAi extends PlayerController {
                 }
             }
         }
-        final Map<Card, ManaCostShard> chosen = ComputerUtilMana.getConvokeOrImproviseFromList(manaCost, untapped, artifacts, creatures);
+        // moxgate 0086 (r6 M5): the waterbend cap (CR 701.67: N from the cost, unaffected by increases and reductions)
+        // bounds the whole pick, not just the threatened creatures added above
+        final Map<Card, ManaCostShard> chosen = ComputerUtilMana.getConvokeOrImproviseFromList(manaCost, untapped, artifacts, creatures, maxReduction);
         // improvise and waterbend don't record the cards they tap, which the AI checks before casting
         if (kept.isEmpty() || !creatures || artifacts) {
             return chosen;
@@ -1734,6 +1796,9 @@ public class PlayerControllerAi extends PlayerController {
         }
         kept.sort(Comparator.comparing((Card c) -> CombatUtil.canAttack(c)).thenComparing(ComputerUtilCard.getCachedCreatureComparator()));
         for (final Card c : kept) {
+            if (maxReduction != null && chosen.size() >= maxReduction) {
+                break; // moxgate 0086 (r6 M5): the cap bounds the creatures kept for combat too
+            }
             ComputerUtilMana.getConvokeOrImproviseFromList(rest.toManaCost(), Lists.newArrayList(c), artifacts, creatures).forEach((card, shard) -> {
                 chosen.put(card, shard);
                 rest.decreaseShard(shard, 1);
@@ -1812,13 +1877,52 @@ public class PlayerControllerAi extends PlayerController {
             if (outside != null) {
                 return outside; // Demonic Consultation with Thassa's Oracle: a card that is not in the library
             }
-            CardCollectionView list = CardLists.filterControlledBy(getGame().getCardsInGame(), player.getOpponents());
-            list = CardLists.filter(list, CardPredicates.NON_LANDS);
-            if (!list.isEmpty()) {
-                return list.get(0).getName();
+            // moxgate 0086 (br-20261108-draf76): the stock fallback ignored the ValidCards restriction and named
+            // the first opposing nonland (Petrified Hamlet "choose a land card name" named a creature). Only names
+            // the effect's own predicate accepts are candidates. Tiers: an opposing card (a nonland first), else any card in
+            // the game, else (below) the first qualifying face.
+            final CardCollectionView opposing = CardLists.filterControlledBy(getGame().getCardsInGame(), player.getOpponents());
+            String named = firstAllowedName(CardLists.filter(opposing, CardPredicates.NON_LANDS), cpp);
+            if (named == null) {
+                named = firstAllowedName(opposing, cpp);
+            }
+            if (named == null) {
+                named = firstAllowedName(getGame().getCardsInGame(), cpp);
+            }
+            if (named != null) {
+                return named;
             }
         }
-        return "Morphling";
+        // moxgate 0086 (br-20261108-draf76): the last resort must satisfy the restriction too. A lazy host has only loaded
+        // faces to scan, so the whole-DB load runs only when none of them qualifies.
+        String name = firstQualifyingFaceName(cpp);
+        if (name == null) {
+            StaticData.instance().ensureAllCardsLoaded();
+            name = firstQualifyingFaceName(cpp);
+        }
+        return name == null ? "" : name;
+    }
+
+    private static String firstQualifyingFaceName(final Predicate<ICardFace> cpp) {
+        return StaticData.instance().getCommonCards().streamAllFaces().filter(cpp)
+                .map(ICardFace::getName).min(Comparator.naturalOrder()).orElse(null);
+    }
+
+    // moxgate 0086 (br-20261108-draf76): the first face name among real cards (no tokens) that cpp accepts. Reads the
+    // card's own faces, so a split card ("Fire // Ice") offers each half the way the human chooser lists them.
+    private static String firstAllowedName(final Iterable<Card> cards, final Predicate<ICardFace> cpp) {
+        for (final Card c : cards) {
+            final CardRules rules = c.isToken() ? null : c.getRules();
+            if (rules == null) {
+                continue;
+            }
+            for (final ICardFace face : new ICardFace[] {rules.getMainPart(), rules.getOtherPart()}) {
+                if (face != null && cpp.test(face)) {
+                    return face.getName();
+                }
+            }
+        }
+        return null;
     }
 
     @Override
@@ -1903,7 +2007,7 @@ public class PlayerControllerAi extends PlayerController {
     @Override
     public int chooseNumberForKeywordCost(SpellAbility sa, Cost cost, KeywordInterface keyword, String prompt, int max) {
         if (sa.hasOptionalKeywordAmount(keyword)) {
-            return Math.min(sa.getOptionalKeywordAmount(keyword), max);
+            return replicateCounterBound(sa, keyword, Math.min(sa.getOptionalKeywordAmount(keyword), max));
         }
         // TODO: improve the logic depending on the keyword and the playability of the cost-modified SA (enough targets present etc.)
         if (keyword.getKeyword() == Keyword.CASUALTY
@@ -1912,8 +2016,10 @@ public class PlayerControllerAi extends PlayerController {
             return 0;
         }
 
-        if (keyword.getKeyword() == Keyword.REPLICATE) {
+        if (keyword.getKeyword() == Keyword.REPLICATE && !moxCounterWithUnlessCost(sa)) {
             // a copy is worth its mana only with a target of its own when a second go at one target does nothing
+            // moxgate 0086: not for a Counter with UnlessCost (Lose Focus): a paid-off copy leaves the target on the
+            // stack, so every further copy still taxes it (the same exemption replicateCounterBound makes)
             max = Math.min(max, replicateCopiesWorthPaying(sa));
         }
 
@@ -1931,7 +2037,55 @@ public class PlayerControllerAi extends PlayerController {
             }
         }
 
-        return chosenAmount;
+        return replicateCounterBound(sa, keyword, chosenAmount);
+    }
+
+    /**
+     * moxgate patch 0086 (br-20260926-hd7s5t, moved here from the host's LoopGuardedAiController Guard 2): bound the
+     * affordability-only answer above for a Replicate cost on a COUNTER-shaped spell to the number of legal stack
+     * targets. A counterspell that consumes its target (CR 608.2b) makes every copy past the number of distinct legal
+     * targets a guaranteed fizzle: the AI replicated Consign to Memory 7 times against ONE triggered ability. Counted
+     * with one pass over the stack, not TargetRestrictions.getNumCandidates (its own TODO says it counts a spell on the
+     * stack twice, as a stack instance and as a card in the Stack zone), and without the AI's own objects (it never
+     * counters itself). A Counter with UnlessCost (Lose Focus, "unless its controller pays {2}") is exempt: a paid-off
+     * copy leaves the target on the stack, so every further copy still taxes it.
+     */
+    /** moxgate 0086: the spell (or a sub-ability) is a Counter that carries UnlessCost ("counter it unless its controller
+     *  pays"), so a repeat at the same target is not wasted. */
+    private static boolean moxCounterWithUnlessCost(final SpellAbility sa) {
+        for (SpellAbility s = sa; s != null; s = s.getSubAbility()) {
+            if (s.getApi() == ApiType.Counter && s.hasParam("UnlessCost")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int replicateCounterBound(final SpellAbility sa, final KeywordInterface keyword, final int affordable) {
+        if (affordable <= 0 || keyword.getKeyword() != Keyword.REPLICATE || sa.getTargetRestrictions() == null) {
+            return affordable;
+        }
+        boolean counter = false;
+        for (SpellAbility s = sa; s != null; s = s.getSubAbility()) {
+            if (s.getApi() == ApiType.Counter) {
+                if (s.hasParam("UnlessCost")) {
+                    return affordable;
+                }
+                counter = true;
+            }
+        }
+        if (!counter) {
+            return affordable;
+        }
+        int targets = 0;
+        for (final forge.game.spellability.SpellAbilityStackInstance si : getGame().getStack()) {
+            if (sa.canTargetSpellAbility(si.getSpellAbility())
+                    && !(sa.getActivatingPlayer() != null && sa.getActivatingPlayer().equals(si.getActivatingPlayer()))) {
+                targets++;
+            }
+        }
+        // the base spell already accounts for one legal target; only copies beyond it can hit anything new
+        return Math.min(affordable, Math.max(0, targets - 1));
     }
 
     private int replicateTargetCount(final SpellAbility sa) {
