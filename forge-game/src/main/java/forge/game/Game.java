@@ -42,6 +42,7 @@ import forge.game.phase.Untap;
 import forge.game.player.*;
 import forge.game.replacement.ReplacementHandler;
 import forge.game.spellability.SpellAbility;
+import forge.game.spellability.SpellAbilityRestriction;
 import forge.game.spellability.SpellAbilityStackInstance;
 import forge.game.staticability.StaticAbilityCantChangeDayTime;
 import forge.game.trigger.TriggerHandler;
@@ -136,6 +137,15 @@ public class Game {
 
     private List<Card> leftBattlefieldThisTurn = Lists.newArrayList();
     private List<Card> leftGraveyardThisTurn = Lists.newArrayList();
+    // moxgate 0056: per-turn copy budgets behind the "this turn" lists below and above (forge.game.TurnHistory, patch 0030).
+    // Each list keeps one entry per event so every count is exact; only the copy behind an entry is shared once one card
+    // has made TurnHistory.COPIES_PER_KEY of them this turn. Cleared with their lists. 2026-11-26 r1: a loop held 515,440 Card objects.
+    private final TurnHistory<Card> leftBattlefieldHistory = new TurnHistory<>();
+    private final TurnHistory<Card> leftGraveyardHistory = new TurnHistory<>();
+    private final TurnHistory<Card> countersAddedHistory = new TurnHistory<>();
+    private final TurnHistory<Card> countersRemovedHistory = new TurnHistory<>();
+    private final TurnHistory<Card> damageSourceHistory = new TurnHistory<>();
+    private final TurnHistory<Card> damageTargetHistory = new TurnHistory<>();
 
     private FCollection<CardDamageHistory> globalDamageHistory = new FCollection<>();
     private IdentityHashMap<Pair<Integer, Boolean>, Pair<Card, GameEntity>> damageThisTurnLKI = new IdentityHashMap<>();
@@ -146,6 +156,8 @@ public class Game {
     private Player initiative;
     private Player monarch;
     private Player monarchBeginTurn;
+    // moxgate 0056 treachery: the one per-Game holder of Treachery's state (Undercover facts, departed seats' last role); empty and unread when off
+    public final IdentityFacts identityFacts = new IdentityFacts();
     private Player startingPlayer;
 
     private Direction turnOrder = Direction.getDefaultDirection();
@@ -165,6 +177,8 @@ public class Game {
     private final GameView view;
     private final Tracker tracker = new Tracker();
     private final UndoManager undoManager = new UndoManager();
+    // moxgate 0056 (perf, epoch; class GameEpoch in 0114): the per-Game mutation epoch.
+    private final GameEpoch epoch = new GameEpoch(this);
 
     /**
      * Gets the id.
@@ -304,11 +318,25 @@ public class Game {
 
     // methods that deal with saving, retrieving and clearing LKI information about cards on zone change
     private final Table<Integer, Long, Card> changeZoneLKIInfo = HashBasedTable.create();
+    /**
+     * moxgate 0056: most look-back entries kept. The table is cleared only when the stack empties, and a loop that never
+     * lets it empty added one copy per zone change (2026-11-26 r1). Past this, the oldest entry is dropped (a lookup that
+     * misses falls back to the card itself, exactly as for a card that never changed zones).
+     */
+    public static final int CHANGE_ZONE_LKI_INFO_CAP = 5000;
+    /** moxgate 0056: {id, timestamp} of every entry of {@link #changeZoneLKIInfo}, oldest first, to find what to drop. */
+    private final java.util.ArrayDeque<long[]> changeZoneLKIOrder = new java.util.ArrayDeque<>();
     public final void addChangeZoneLKIInfo(Card lki) {
         if (lki == null) {
             return;
         }
-        changeZoneLKIInfo.put(lki.getId(), lki.getGameTimestamp(), lki);
+        if (changeZoneLKIInfo.put(lki.getId(), lki.getGameTimestamp(), lki) == null) {
+            changeZoneLKIOrder.add(new long[] { lki.getId(), lki.getGameTimestamp() });
+            while (changeZoneLKIOrder.size() > CHANGE_ZONE_LKI_INFO_CAP) {
+                final long[] oldest = changeZoneLKIOrder.poll();
+                changeZoneLKIInfo.remove((int) oldest[0], oldest[1]);
+            }
+        }
     }
     public final Card getChangeZoneLKIInfo(Card c) {
         if (c == null) {
@@ -318,13 +346,15 @@ public class Game {
     }
     public final void clearChangeZoneLKIInfo() {
         changeZoneLKIInfo.clear();
+        changeZoneLKIOrder.clear();
     }
 
+    // moxgate 0056: readers of both lists filter the copies ("creatures that left the battlefield this turn") and count them
     public void addLeftBattlefieldThisTurn(Card lki) {
-        leftBattlefieldThisTurn.add(lki);
+        leftBattlefieldThisTurn.add(lki == null ? null : leftBattlefieldHistory.keep(TurnHistory.key(lki.getId(), 0), lki));
     }
     public void addLeftGraveyardThisTurn(Card lki) {
-        leftGraveyardThisTurn.add(lki);
+        leftGraveyardThisTurn.add(lki == null ? null : leftGraveyardHistory.keep(TurnHistory.key(lki.getId(), 0), lki));
     }
 
     public List<Card> getLeftBattlefieldThisTurn() {
@@ -336,9 +366,11 @@ public class Game {
 
     public void clearLeftBattlefieldThisTurn() {
         leftBattlefieldThisTurn.clear();
+        leftBattlefieldHistory.clear();
     }
     public void clearLeftGraveyardThisTurn() {
         leftGraveyardThisTurn.clear();
+        leftGraveyardHistory.clear();
     }
 
     public Game(Iterable<RegisteredPlayer> players0, GameRules rules0, Match match0) {
@@ -496,6 +528,10 @@ public class Game {
     public final StaticEffects getStaticEffects() {
         return staticEffects;
     }
+    // moxgate 0056 (perf, epoch; class GameEpoch in 0114)
+    public final GameEpoch epoch() {
+        return epoch;
+    }
     public final ReplacementHandler getReplacementHandler() {
         return replacementHandler;
     }
@@ -541,7 +577,25 @@ public class Game {
     public CardCollectionView getCardsPlayerCanActivateInStack() {
         return CardLists.filter(stackZone.getCards(), c -> {
             for (final SpellAbility sa : c.getSpellAbilities()) {
-                final ZoneType restrictZone = sa.getRestrictions().getZone();
+                // AbilitySub is the one SpellAbility constructed without a restriction object
+                // (SpellAbility.java:210-212 builds one only when the instance is NOT an
+                // AbilitySub), and a sub-ability has no activation zone of its own -- it runs as
+                // part of its parent, so it can never be the Stack activation this is looking
+                // for. Skipping it is the same answer the dereference was reaching for, minus the
+                // NullPointerException that killed the game worker:
+                //
+                //     session s13: runGame failed: java.lang.NullPointerException: Cannot invoke
+                //     "forge.game.spellability.SpellAbilityRestriction.getZone()" because the
+                //     return value of "forge.game.spellability.SpellAbility.getRestrictions()"
+                //     is null at forge.game.Game.getCardsPlayerCanActivateInStack
+                //
+                // This runs from MagicStack.add on essentially every cast, so a single
+                // sub-ability reachable through a stack card's getSpellAbilities() ends the game.
+                final SpellAbilityRestriction restrict = sa.getRestrictions();
+                if (restrict == null) {
+                    continue;
+                }
+                final ZoneType restrictZone = restrict.getZone();
                 if (ZoneType.Stack == restrictZone) {
                     return true;
                 }
@@ -922,6 +976,29 @@ public class Game {
     }
 
     /**
+     * moxgate 0056 part 3 (br-20261128-8s9ogj): the first player after {@code leaving} in turn order whose outcome is not
+     * set yet. getNextPlayerAfter looks at ingamePlayers, which onPlayerLost trims late, while checkGameOverCondition marks
+     * EVERY loser of one state check first; so the seat "after" the leaver can be a loser too and must not inherit the
+     * leaver's Effects or run their triggers. Falls back to getNextPlayerAfter when everyone is out.
+     */
+    public Player getNextPlayerStillInGame(final Player leaving) {
+        final int total = allPlayers.size();
+        final int shift = getTurnOrder().getShift();
+        int i = allPlayers.indexOf(leaving);
+        if (i >= 0) {
+            Player cand;
+            do { // one lap at most: it ends back on the leaver
+                i = ((i + shift) % total + total) % total;
+                cand = allPlayers.get(i);
+                if (cand != leaving && cand.isInGame()) {
+                    return cand;
+                }
+            } while (cand != leaving);
+        }
+        return getNextPlayerAfter(leaving);
+    }
+
+    /**
      * Get the player whose turn it is after a given player's turn, taking turn
      * order into account.
      * @param playerTurn a {@link Player}, or {@code null}.
@@ -981,15 +1058,46 @@ public class Game {
         return myPosition - startPosition + 1;
     }
 
+    /**
+     * moxgate 2HG stage 3 (CR 724.4 / 725.4, 805.9): who takes the crown or the initiative when {@code leaving} holds it and
+     * leaves: the active player, or the next player in turn order when the active player is the one leaving. In a
+     * shared-turns game several heads are the active player; the first of them still in the game other than the leaver
+     * (the primary head first) takes it, and only if none is left does it pass to the next player in turn order. One
+     * active player (the player whose turn it is, as before) in every other game.
+     */
+    private Player heirOfTheTurn(final Player leaving) {
+        final Player turn = getPhaseHandler().getPlayerTurn();
+        if (getRules().isSharedTeamTurns()) {
+            for (final Player head : getPhaseHandler().getActivePlayers()) {
+                if (head != leaving && head.isInGame() && !head.hasLost()) {
+                    return head;
+                }
+            }
+            return getNextPlayerAfter(leaving);
+        }
+        return leaving.equals(turn) ? getNextPlayerAfter(leaving) : turn;
+    }
+
+
     public void onPlayerLost(Player p) {
+        // moxgate 0056 (perf, epoch; class GameEpoch in 0114): action boundary
+        final GameEpoch epoch_ = epoch;
+        epoch_.enter();
+        try {
         //set for Avatar
         p.setHasLost(true);
+        // moxgate 0056 treachery (702.TR01a, 907.12): as the player loses, their identities turn face up (no unveil trigger) and
+        // the game remembers their team, before anything of theirs leaves
+        if (rules.isTreachery()) {
+            IdentityRules.revealOnLeaving(p);
+        }
         // CR 800.4 Losing a Multiplayer game
         CardCollectionView cards = this.getCardsInGame();
         boolean planarControllerLost = false;
         boolean planarOwnerLost = false;
         boolean isMultiplayer = getPlayers().size() > 2;
         CardZoneTable triggerList = new CardZoneTable(getLastStateBattlefield(), getLastStateGraveyard());
+        CardCollection ceasingCards = new CardCollection();
 
         // CR 702.142f & 707.9
         // If a player leaves the game, all face-down cards that player owns must be revealed to all players.
@@ -1004,7 +1112,10 @@ public class Game {
 
         for (Card c : cards) {
             // CR 800.4d if card is controlled by opponent, LTB should trigger
-            if (c.getOwner().equals(p) && c.getController().equals(p)) {
+            // moxgate 0056 part 3: not for a Command-zone Effect that survives the loss (it moves to the next player
+            // below): its leave trigger is what ends "until X leaves the battlefield" for the loser's cards.
+            if (c.getOwner().equals(p) && c.getController().equals(p)
+                    && !(c.getEffectSource() != null && !c.isEmblem() && p.getZone(ZoneType.Command).contains(c))) {
                 getTriggerHandler().clearActiveTriggers(c, null);
             }
         }
@@ -1025,19 +1136,18 @@ public class Game {
                 // unattach all "Enchant Player"
                 c.removeAttachedTo(p);
                 if (c.getOwner().equals(p)) {
+                    // moxgate 0056 treachery (907.11b): an identity its owner no longer controls stays in the game
+                    if (rules.isTreachery() && IdentityRules.staysWithController(c, p)) {
+                        continue;
+                    }
                     // check that it wasn't cleaned up already
                     if (c.getEffectSource() != null && !c.isEmblem() && p.getZone(ZoneType.Command).contains(c)) {
                         c.getZone().remove(c);
                         // move effect to another player so they continue to work
-                        getNextPlayerAfter(p).getZone(ZoneType.Command).add(c);
+                        getNextPlayerStillInGame(p).getZone(ZoneType.Command).add(c);
                     } else {
-                        for (Card cc : cards) {
-                            cc.removeImprintedCard(c);
-                            cc.removeEncodedCard(c);
-                            cc.removeRemembered(c);
-                            cc.removeAttachedTo(c);
-                            cc.removeAttachedCard(c);
-                        }
+                        // moxgate 0056 part 3: the strip of references to this card runs AFTER the leave triggers (below)
+                        ceasingCards.add(c);
                         triggerList.put(c.getZone().getZoneType(), null, c);
                         getAction().ceaseToExist(c, false);
                     }
@@ -1049,7 +1159,9 @@ public class Game {
                     }
                     c.removeTempController(p);
                     // return stolen spells
-                    if (c.isInZone(ZoneType.Stack)) {
+                    // moxgate patch 0056 part 2: a stack card with no cast SA (a copy, a restored or mid-payment
+                    // stack host) has no stolen spell to hand back; looking it up NPE'd the loss processing.
+                    if (c.isInZone(ZoneType.Stack) && c.getCastSA() != null) {
                         SpellAbilityStackInstance si = getStack().getInstanceMatchingSpellAbilityID(c.getCastSA());
                         if (si != null) {
                             si.setActivatingPlayer(c.getController());
@@ -1066,6 +1178,20 @@ public class Game {
         }
 
         triggerList.triggerChangesZoneAll(this, null);
+
+        // moxgate 0056 part 3 (br-20261128-8s9ogj, Oubliette / Out of Time / Lucius the Eternal): drop the references to
+        // the cards that left the game only now. A surviving Command-zone Effect (moved to the next player above) keys
+        // its leave trigger on Card.IsImprinted / Card.IsRemembered, so stripping before the triggers ran left the
+        // trigger nothing to match and the phased-out creature stayed out for good (CR 800.4a).
+        for (Card c : ceasingCards) {
+            for (Card cc : cards) {
+                cc.removeImprintedCard(c);
+                cc.removeEncodedCard(c);
+                cc.removeRemembered(c);
+                cc.removeAttachedTo(c);
+                cc.removeAttachedCard(c);
+            }
+        }
 
         // CR 901.6 If the current planar controller would leave the game, instead the next player
         // in turn order that wouldn't leave the game becomes the planar controller
@@ -1101,21 +1227,13 @@ public class Game {
         if (p.isMonarch()) {
             // CR 724.4 if the player who lost was the Monarch, someone else will be the monarch
             // TODO need to check rules if it should try the next player if able
-            if (p.equals(getPhaseHandler().getPlayerTurn())) {
-                getAction().becomeMonarch(getNextPlayerAfter(p), p.getMonarchSet());
-            } else {
-                getAction().becomeMonarch(getPhaseHandler().getPlayerTurn(), p.getMonarchSet());
-            }
+            getAction().becomeMonarch(heirOfTheTurn(p), p.getMonarchSet());
         }
 
         if (p.hasInitiative()) {
             // CR 725.4 If the player who has the initiative leaves the game, the active player takes the initiative
             // If the active player is leaving the game or if there is no active player, the next player in turn order takes the initiative.
-            if (p.equals(getPhaseHandler().getPlayerTurn())) {
-                getAction().takeInitiative(getNextPlayerAfter(p), p.getInitiativeSet());
-            } else {
-                getAction().takeInitiative(getPhaseHandler().getPlayerTurn(), p.getInitiativeSet());
-            }
+            getAction().takeInitiative(heirOfTheTurn(p), p.getInitiativeSet());
         }
 
         // Remove leftover items from
@@ -1134,6 +1252,10 @@ public class Game {
         getTriggerHandler().runTrigger(TriggerType.LosesGame, runParams, false);
 
         getTriggerHandler().onPlayerLost(p);
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     /**
@@ -1364,7 +1486,8 @@ public class Game {
             result = Lists.newArrayList();
             countersAddedThisTurn.put(cType, putter, result);
         }
-        result.add(Pair.of(CardCopyService.getLKICopy(card), value));
+        // moxgate 0056: readers sum the values of the rows whose card matches a filter; the copy is shared past the budget
+        result.add(Pair.of(countersAddedHistory.keep(TurnHistory.key(card.getId(), 0), () -> CardCopyService.getLKICopy(card)), value));
     }
 
     public int getCounterAddedThisTurn(CounterType cType, String validPlayer, String validCard, Card source, Player sourceController, CardTraitBase ctb) {
@@ -1412,13 +1535,23 @@ public class Game {
         return result;
     }
 
+    /**
+     * moxgate patch 0056: the raw (counter type, putter) -> [(LKI card, amount)] rows behind
+     * {@link #getCounterAddedThisTurn} (which folds player and card identity away), read-only, for snapshotting.
+     */
+    public Table<CounterType, Player, List<Pair<Card, Integer>>> getCountersAddedThisTurnRows() {
+        return com.google.common.collect.Tables.unmodifiableTable(countersAddedThisTurn);
+    }
+
     public void clearCountersThisTurn() {
         countersAddedThisTurn.clear();
         countersRemovedThisTurn.clear();
+        countersAddedHistory.clear();
+        countersRemovedHistory.clear();
     }
 
     public void addCounterRemovedThisTurn(CounterType cType, Card card, Integer value) {
-        countersRemovedThisTurn.put(cType, Pair.of(CardCopyService.getLKICopy(card), value));
+        countersRemovedThisTurn.put(cType, Pair.of(countersRemovedHistory.keep(TurnHistory.key(card.getId(), 0), () -> CardCopyService.getLKICopy(card)), value));
     }
     public void addCounterRemovedThisTurn(CounterType cType, Player player, Integer value) {
         countersRemovedThisTurn.put(cType, Pair.of(player, value));
@@ -1475,6 +1608,24 @@ public class Game {
     public void clearGlobalDamageHistory() {
         globalDamageHistory.clear();
         damageThisTurnLKI.clear();
+        damageSourceHistory.clear();
+        damageTargetHistory.clear();
+    }
+
+    /**
+     * moxgate 0056: the look-back copy of a damage source for {@link #addGlobalDamageHistory}: {@code fresh} for the first
+     * {@link TurnHistory#COPIES_PER_KEY} events of one source this turn, then that source's newest copy (one damage event
+     * per entry stays; the readers filter the source and target of each event).
+     */
+    public Card damageSourceCopy(Card source, java.util.function.Supplier<Card> fresh) {
+        return damageSourceHistory.keep(TurnHistory.key(source.getId(), 0), fresh);
+    }
+    /** moxgate 0056: {@link #damageSourceCopy} for the damaged entity; a player is its own look-back, only a card is copied. */
+    public GameEntity damageTargetCopy(GameEntity target, java.util.function.Supplier<GameEntity> fresh) {
+        if (!(target instanceof Card)) {
+            return fresh.get();
+        }
+        return damageTargetHistory.keep(TurnHistory.key(((Card) target).getId(), 0), () -> (Card) fresh.get());
     }
 
     public Pair<Card, GameEntity> getDamageLKI(Pair<Integer, Boolean> dmg) {
