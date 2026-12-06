@@ -77,6 +77,10 @@ public class AiAttackController {
     private final Player ai;
     private Player defendingOpponent;
 
+    // moxgate 2HG stage 4 (team-aware AI): in a Two-Headed Giant this head's partner's creatures that are, or will probably be,
+    // attacking in the same combat (see teamAttackPool); empty everywhere else, so no other mode changes.
+    private List<Card> mateAttackers = new ArrayList<>();
+
     private int aiAggression = 0; // how aggressive the ai is attack will be depending on circumstances
     private final boolean nextTurn; // include creature that can only attack/block next turn
 
@@ -90,6 +94,26 @@ public class AiAttackController {
         this(ai, false);
     } // constructor
 
+    // moxgate patch 0006 (go-wide combat fast path, notNeededAsBlockers): boards SMALLER than
+    // this keep upstream behavior byte-identical (the per-candidate refinement loop is cheap
+    // there); larger boards try the two-solve all-in shortcut first. 10 candidate blockers is
+    // past any normal early/mid-game board but well under the measured cost knee (~50).
+    private static final int GO_WIDE_FAST_PATH_MIN_BLOCKERS = 10;
+    // moxgate patch 0006: when the all-in shortcut does not apply (a genuinely threatening
+    // crackback), refine only this many of the strongest candidates -- each refinement step is a
+    // full hypothetical block-solve, so an unbounded loop is O(n^2 * m) on a go-wide board.
+    private static final int GO_WIDE_MAX_REFINED_BLOCKERS = 25;
+    // moxgate patch 0006 part C (attack-planning budget, br-20260915-krenko-ai-wont-stop-thinking):
+    // wall-clock budget for ONE declareAttackers call. The crackback refinement below is still a
+    // full block-solve per candidate even with the cap above, and at 38 vs 47 creatures one solve
+    // costs ~5s natively, so 25 of them held the game thread at Declare Attackers for minutes.
+    // Once the budget is spent the refinement stops and every candidate not yet proven unneeded
+    // stays home as a blocker (conservative, same direction as the cap). 8s: a 10x12 board (48
+    // permanents) plans in 2.2-5.1s depending on host load, so ordinary boards stay clear of it;
+    // it matches the 8s per-decision AI eval ceiling the host already treats as the felt wait.
+    static final long PLANNING_BUDGET_MS = 8_000L;
+    private long planningStartNanos = 0L; // 0 = not inside declareAttackers
+
     public AiAttackController(final Player ai, boolean nextTurn) {
         this.ai = ai;
         defendingOpponent = choosePreferredDefenderPlayer(ai, true);
@@ -101,7 +125,7 @@ public class AiAttackController {
     public AiAttackController(final Player ai, Card attacker) {
         this.ai = ai;
         defendingOpponent = choosePreferredDefenderPlayer(ai, true);
-        this.oppList = getOpponentCreatures(defendingOpponent);
+        this.oppList = defendingBoard(defendingOpponent);
         myList = ai.getCreaturesInPlay();
         this.nextTurn = false;
         this.attackers = new ArrayList<>();
@@ -115,7 +139,7 @@ public class AiAttackController {
         if (defender instanceof Card card && card.isBattle()) {
             this.oppList = getOpponentCreatures(card.getProtectingPlayer());
         } else {
-            this.oppList = getOpponentCreatures(defendingOpponent);
+            this.oppList = defendingBoard(defendingOpponent);
         }
         this.attackers = new ArrayList<>();
         for (Card c : myList) {
@@ -124,6 +148,62 @@ public class AiAttackController {
             }
         }
         this.blockers = getPossibleBlockers(oppList, this.attackers, this.nextTurn);
+    }
+
+    /**
+     * moxgate 2HG stage 4 (CR 805.10d): the creatures that can block for {@code defender}: its own, and in a Two-Headed Giant
+     * its partner's too (a defending team blocks as one, and the damage lands on its one life total whichever head it was
+     * aimed at). Exactly {@link #getOpponentCreatures} everywhere else.
+     */
+    private static List<Card> defendingBoard(final Player defender) {
+        final List<Card> board = getOpponentCreatures(defender);
+        if (ComputerUtilCombat.isGiantHead(defender)) {
+            for (final Player mate : defender.getTeamMates(false)) {
+                board.addAll(getOpponentCreatures(mate));
+            }
+        }
+        return board;
+    }
+
+    /**
+     * moxgate 2HG stage 4: the creatures of this head's partner that count towards the team's attack. A partner whose
+     * declaration already happened (it comes before this head in {@code combat.getAttackingPlayers()}) counts with what it
+     * declared, whoever controls it. A partner AI who declares AFTER this head counts with its creatures that can attack
+     * and deal damage this turn and need no attack payment (a likely attack, assumed because it reasons exactly like this
+     * head over the same combined board). A partner who is not an AI and has not declared yet counts for nothing: this
+     * head never assumes what a person will do. Empty outside a giant.
+     */
+    private List<Card> teamAttackPool(final Combat combat) {
+        final List<Card> pool = new ArrayList<>();
+        if (nextTurn || combat == null || !ComputerUtilCombat.isGiantHead(ai) || defendingOpponent == null) {
+            return pool;
+        }
+        final List<Player> order = combat.getAttackingPlayers();
+        final int me = order.indexOf(ai);
+        if (me < 0) {
+            return pool;
+        }
+        for (final Player mate : ai.getTeamMates(false)) {
+            final int at = order.indexOf(mate);
+            if (at < 0) {
+                continue;
+            }
+            if (at < me) {
+                for (final Card c : combat.getAttackers()) {
+                    if (c.getController().equals(mate)) {
+                        pool.add(c);
+                    }
+                }
+            } else if (mate.getController().isAI()) {
+                for (final Card c : mate.getCreaturesInPlay()) {
+                    if (c.getNetCombatDamage() > 0 && CombatUtil.canAttack(c, defendingOpponent)
+                            && CombatUtil.getAttackCost(ai.getGame(), c, defendingOpponent) == null) {
+                        pool.add(c);
+                    }
+                }
+            }
+        }
+        return pool;
     }
 
     public static List<Card> getOpponentCreatures(final Player defender) {
@@ -195,7 +275,17 @@ public class AiAttackController {
         return choosePreferredDefenderPlayer(ai, false);
     }
     public static Player choosePreferredDefenderPlayer(Player ai, boolean forCombatDmg) {
+        final Player treachery = ai.getGame().getRules().isTreachery() ? TreacheryAi.preferredDefender(ai, forCombatDmg) : null; // moxgate 0006: treachery role-aware defender (TreacheryAi owns it; null = stock choice)
+        if (treachery != null) { return treachery; }
         PlayerCollection opponents = ai.getOpponents();
+        if (forCombatDmg) {
+            // moxgate 0006 (br-20261130-sje27c): an opponent none of our creatures can damage (protection from
+            // everything, a prevention shield) is no target while another opponent exists
+            final PlayerCollection hittable = opponents.filter(o -> canHurtInCombat(ai, o));
+            if (!hittable.isEmpty()) {
+                opponents = hittable;
+            }
+        }
         if (opponents.size() < 2) {
             return Iterables.getFirst(opponents, null);
         }
@@ -205,8 +295,8 @@ public class AiAttackController {
             final int life = opp.getLife();
             int score = ComputerUtil.evaluateBoardPosition(ai, opp);
             int lowLifeThreshold = Math.min(20, opp.getStartingLife());
-            if (life > 0 && life < lowLifeThreshold) {
-                // TODO commander damage
+            // moxgate 0006 (br-20261205-igk2xl): for combat the low-life "finish them" term applies only to a player this AI can finish
+            if (life > 0 && life < lowLifeThreshold && (!forCombatDmg || canFinish(ai, opp))) {
                 int lifeDeficit = lowLifeThreshold - life;
                 score += lifeDeficit * lifeDeficit;
             }
@@ -231,6 +321,38 @@ public class AiAttackController {
         int threatLimit = Collections.max(threatScores.values()) - 10 - ai.getGame().getPhaseHandler().getTurn();
         threatScores.values().removeIf(e -> e < threatLimit);
         return Aggregates.random(threatScores.keySet());
+    }
+
+    /**
+     * moxgate 0006 (br-20261205-igk2xl): can {@code ai} finish {@code opp} with one combat? True when the creatures of ours that can
+     * attack {@code opp} would deal at least its life if none were blocked (damageIfUnblocked: prevention, redirects and
+     * "can't lose life" count), or one of our commanders that can attack it would reach the commander damage threshold on it.
+     * "Can attack" is this turn's attack (untapped, not summoning sick) while this combat is still to come, and next turn's otherwise.
+     */
+    static boolean canFinish(final Player ai, final Player opp) {
+        final forge.game.phase.PhaseType phase = ai.getGame().getPhaseHandler().getPhase();
+        final boolean thisCombat = ai.getGame().getPhaseHandler().isPlayerTurn(ai)
+                && phase.isBefore(forge.game.phase.PhaseType.COMBAT_DECLARE_BLOCKERS);
+        final int threshold = ai.getGame().getRules().getCommanderDamageThreshold();
+        int total = 0;
+        for (final Card c : ai.getCreaturesInPlay()) {
+            if (!(thisCombat ? CombatUtil.canAttack(c, opp) : ComputerUtilCombat.canAttackNextTurn(c, opp))) {
+                continue;
+            }
+            final int dmg = ComputerUtilCombat.damageIfUnblocked(c, opp, null, false);
+            total += dmg;
+            if (c.isCommander() && opp.getCommanderDamage(c) + dmg >= threshold) {
+                return true;
+            }
+        }
+        return total >= opp.getLife();
+    }
+
+    /** moxgate 0006: some creature of ours would deal combat damage to {@code opp} (an AI with no creatures asks nothing). */
+    private static boolean canHurtInCombat(final Player ai, final Player opp) {
+        final CardCollectionView creatures = ai.getCreaturesInPlay();
+        return creatures.isEmpty()
+                || creatures.anyMatch(c -> ComputerUtilCombat.predictDamageTo(opp, c.getNetCombatDamage(), c, true) > 0);
     }
 
     public static List<Card> sortAttackers(final List<Card> in) {
@@ -339,6 +461,16 @@ public class AiAttackController {
 
     // this checks to make sure that the computer player doesn't lose when the human player attacks
     public final List<Card> notNeededAsBlockers(final List<Card> currentAttackers, final List<Card> potentialAttackers) {
+        // moxgate 2HG stage 4 (AI speed): a giant's crackback solves share their pair verdicts for the length of this decision
+        final boolean opened = ComputerUtilCombat.isGiantHead(ai) && AiBlockController.openVerdictScope();
+        try {
+            return notNeededAsBlockersPlan(currentAttackers, potentialAttackers);
+        } finally {
+            AiBlockController.closeVerdictScope(opened);
+        }
+    }
+
+    private List<Card> notNeededAsBlockersPlan(final List<Card> currentAttackers, final List<Card> potentialAttackers) {
         AITimeoutTracker.check();
         // check for time walks
         if (ai.getGame().getPhaseHandler().isPlayerNextTurn(ai)) {
@@ -415,14 +547,65 @@ public class AiAttackController {
                 }
             }
 
+            // moxgate patch 0006 (go-wide combat fast path): the refinement loop below runs a FULL
+            // hypothetical block-solve (predictNextCombatsRemainingLife -> new AiBlockController ->
+            // assignBlockersForCombat) once PER candidate blocker -- O(n^2 * m) on a go-wide board,
+            // on the game thread, outside any AI_TIMEOUT future (nothing bounds it). At 100+
+            // creatures ONE declare-attackers decision takes seconds natively and effectively
+            // freezes slow single-context JVMs (the in-browser CheerpJ engine). Monotonicity makes
+            // a two-solve shortcut sound: committing MORE attackers only removes defenders, so the
+            // predicted outcome can only get worse -- if the ALL-IN prediction (every non-vigilante
+            // candidate committed) is as safe as the all-held baseline, every intermediate step of
+            // the loop below is sandwiched between equal extremes and the loop would have kept every
+            // candidate. Aggro decks (checkDiff=false) only consult the binary life-in-danger flag,
+            // so "all-in not in danger" alone suffices there. Gated on a board size no normal game
+            // reaches, so small/mid-board AI behavior is byte-identical to upstream.
+            boolean fastPathAllIn = false;
+            if (blockers.size() > GO_WIDE_FAST_PATH_MIN_BLOCKERS) {
+                final CardCollection allIn = new CardCollection(notNeededAsBlockers);
+                for (final Card c : blockers) {
+                    if (!vigilantes.contains(c)) {
+                        allIn.add(c);
+                    }
+                }
+                final int allInLife = ComputerUtil.predictNextCombatsRemainingLife(ai, playAggro, pilotsNonAggroDeck, 0, allIn);
+                if (allInLife != Integer.MIN_VALUE
+                        && (!pilotsNonAggroDeck || allInLife == lastAcceptableBaselineLife)) {
+                    notNeededAsBlockers.clear();
+                    notNeededAsBlockers.addAll(allIn);
+                    fastPathAllIn = true;
+                }
+            }
+
             // try to use strongest as attacker first
             CardLists.sortByPowerDesc(blockers);
 
-            for (Card c : blockers) {
+            // moxgate patch 0006: when the all-in shortcut did not apply (the opponent's crackback
+            // is genuinely threatening), bound the per-candidate refinement to the strongest few --
+            // the remainder stay held back as blockers, which is conservative (never lethal) and is
+            // what the unbounded loop tends toward on a threatened board anyway.
+            final List<Card> refineCandidates = (!fastPathAllIn && blockers.size() > GO_WIDE_MAX_REFINED_BLOCKERS)
+                    ? blockers.subList(0, GO_WIDE_MAX_REFINED_BLOCKERS) : blockers;
+
+            if (!fastPathAllIn) {
+            int refined = 0;
+            for (Card c : refineCandidates) {
                 if (vigilantes.contains(c)) {
                     // TODO predict the chance it might die if attacking
                     continue;
                 }
+                // moxgate patch 0006 part C: out of planning time -- this and every later
+                // candidate stays held back as a blocker (never added to notNeededAsBlockers).
+                if (planningStartNanos != 0L
+                        && System.nanoTime() - planningStartNanos > PLANNING_BUDGET_MS * 1_000_000L) {
+                    System.out.println("AiAttackController: attack-planning budget (" + PLANNING_BUDGET_MS
+                            + "ms) spent after " + refined + " of " + refineCandidates.size()
+                            + " crackback refinements; board " + ai.getCreaturesInPlay().size() + " own vs "
+                            + ai.getOpponents().getCreaturesInPlay().size()
+                            + " opposing creatures; the rest stay back as blockers");
+                    break;
+                }
+                refined++;
                 notNeededAsBlockers.add(c);
                 int currentBaselineLife = ComputerUtil.predictNextCombatsRemainingLife(ai, playAggro, pilotsNonAggroDeck, 0, notNeededAsBlockers);
                 // AI doesn't know from what it will lose, so it might still keep an unnecessary blocker back sometimes
@@ -455,6 +638,7 @@ public class AiAttackController {
                     lastAcceptableBaselineLife = currentBaselineLife;
                 }
             }
+            } // moxgate patch 0006: end !fastPathAllIn (all-in shortcut replaces the loop)
         }
 
         // these creatures will be available to block anyway
@@ -603,9 +787,17 @@ public class AiAttackController {
 
         CardLists.sortByPowerDesc(this.attackers);
 
+        // moxgate 2HG stage 4: the lethal check counts the whole team's attack (this head's and its partner's) against the
+        // team's one life total and the defending team's two boards of blockers
+        final List<Card> assaultAttackers = new ArrayList<>(this.attackers);
+        assaultAttackers.addAll(mateAttackers);
+        if (!mateAttackers.isEmpty()) {
+            CardLists.sortByPowerDesc(assaultAttackers);
+        }
+
         final CardCollection unblockedAttackers = new CardCollection();
         final CardCollection blockedAttackers = new CardCollection();
-        final CardCollection remainingAttackers = new CardCollection(this.attackers);
+        final CardCollection remainingAttackers = new CardCollection(assaultAttackers);
         final CardCollection remainingBlockers = new CardCollection(this.blockers);
 
         int maxBlockersAfterCrew = remainingBlockers.size();
@@ -628,13 +820,16 @@ public class AiAttackController {
             // split categorizedAttackers such that the ones with evasion come first and
             // can be properly accounted for. Note that at this point the attackers need
             // to be sorted by power already (see the Collections.sort call above).
-            categorizedAttackers = ComputerUtilCombat.categorizeAttackersByEvasion(this.attackers);
+            categorizedAttackers = ComputerUtilCombat.categorizeAttackersByEvasion(assaultAttackers);
         } else {
-            categorizedAttackers = Lists.newArrayList(this.attackers);
+            categorizedAttackers = Lists.newArrayList(assaultAttackers);
         }
 
         Map<Card, Integer> attackCosts = Maps.newHashMap();
         for (Card attacker : categorizedAttackers) {
+            if (mateAttackers.contains(attacker)) {
+                continue; // moxgate 2HG stage 4: the partner pays its own attack costs
+            }
             Cost tax = CombatUtil.getAttackCost(ai.getGame(), attacker, defendingOpponent);
             if (tax != null && tax.getCostMana().getMana().getCMC() > 0) {
                 // TODO might sort by quotient of dmg/cost for best combination
@@ -683,7 +878,7 @@ public class AiAttackController {
 
         for (Card blocker : this.blockers) {
             if (blocker.canBlockAny()) {
-                for (Card attacker : this.attackers) {
+                for (Card attacker : assaultAttackers) {
                     if (CombatUtil.canBlock(attacker, blocker)) {
                         remainingAttackers.remove(attacker);
                         blockedAttackers.add(attacker);
@@ -772,6 +967,8 @@ public class AiAttackController {
         if (defs.size() == 1) {
             return defs.getFirst();
         }
+        final GameEntity treachery = ai.getGame().getRules().isTreachery() ? TreacheryAi.chooseDefender(ai, c, defendingOpponent, bAssault) : null; // moxgate 0006: treachery role-aware defender (TreacheryAi owns it; null = stock choice)
+        if (treachery != null) { return treachery; }
         GameEntity prefDefender = defs.contains(defendingOpponent) ? defendingOpponent : defs.get(0);
 
         // 1. assault the opponent if you can kill him
@@ -809,7 +1006,17 @@ public class AiAttackController {
      * @return a {@link forge.game.combat.Combat} object.
      */
     public final int declareAttackers(final Combat combat) {
-        // TODO plan the attack with teammates, so lethal that needs both players' creatures is found (CR 805.10b)
+        // moxgate patch 0006 part C: the budget clock runs only for the duration of this call.
+        planningStartNanos = System.nanoTime();
+        try {
+            return declareAttackersWithinBudget(combat);
+        } finally {
+            planningStartNanos = 0L;
+        }
+    }
+
+    private int declareAttackersWithinBudget(final Combat combat) {
+        // (upstream's TODO "plan the attack with teammates" is what moxgate 2HG stage 4's teamAttackPool now does)
         final long id = AITimeoutTracker.key(ai.getGame().getId(), ai.getId());
         final long timeoutNanos = TimeUnit.SECONDS.toNanos(ai.getGame().getAITimeout());
         // predicting a HUMAN player's attack must not light up that player's timer bar
@@ -822,9 +1029,13 @@ public class AiAttackController {
             if (this.attackers.isEmpty() && ai.getOpponents().size() > 1) {
                 final PlayerCollection opps = ai.getOpponents();
                 opps.remove(defendingOpponent);
+                if (ai.getGame().getRules().isTreachery()) { TreacheryAi.fallbackPool(ai, opps, defendingOpponent); } // moxgate 0006: treachery role-aware fallback (TreacheryAi trims opps, the stock random pick follows)
                 defendingOpponent = Aggregates.random(opps);
                 refreshCombatants(defendingOpponent);
             }
+
+            // moxgate 2HG stage 4: who else on this team attacks in this combat
+            mateAttackers = teamAttackPool(combat);
 
             // TODO ideally requirements and attackMax are calculated first. so AI knows which attackers can't contribute
             final boolean bAssault = doAssault();
@@ -1118,6 +1329,12 @@ public class AiAttackController {
                 }
             }
 
+            // moxgate 2HG stage 4: the partner's attackers add to what the team can deal
+            for (final Card mc : mateAttackers) {
+                candidateUnblockedDamage += ComputerUtilCombat.damageIfUnblocked(mc, defendingOpponent, null, false);
+                computerForces++;
+            }
+
             CardCollection categorizedOppList = new CardCollection();
             if (predictEvasion) {
                 // If predicting evasion, make sure that attackers with evasion are considered first
@@ -1180,12 +1397,19 @@ public class AiAttackController {
             boolean doAttritionalAttack = false;
             // get list of attackers ordered from low power to high
             CardLists.sortByPowerAsc(this.attackers);
+            // moxgate 2HG stage 4: the team's weight of numbers (this head's attackers and its partner's) against the blockers of
+            // the defending team (oppList already holds both defending heads' creatures)
+            final List<Card> attritionPool = new ArrayList<>(this.attackers);
+            if (!mateAttackers.isEmpty()) {
+                attritionPool.addAll(mateAttackers);
+                CardLists.sortByPowerAsc(attritionPool);
+            }
             // get player life total
             int humanLife = defendingOpponent.getLife();
             // get the list of attackers up to the first blocked one
             final List<Card> attritionalAttackers = new ArrayList<>();
-            for (int x = 0; x < (this.attackers.size() - humanForces); x++) {
-                attritionalAttackers.add(this.attackers.get(x));
+            for (int x = 0; x < (attritionPool.size() - humanForces); x++) {
+                attritionalAttackers.add(attritionPool.get(x));
             }
             // until the attackers are used up or the player would run out of life
             int attackRounds = 1;
@@ -1263,7 +1487,7 @@ public class AiAttackController {
             // TODO replace with nice descriptive variable names
             if (ratioDiff > 0 && doAttritionalAttack) {
                 aiAggression = 5; // attack at all costs
-            } else if ((ratioDiff >= 1 && this.attackers.size() > 1 && (humanLifeToDamageRatio < 2 || outNumber > 0))
+            } else if ((ratioDiff >= 1 && attritionPool.size() > 1 && (humanLifeToDamageRatio < 2 || outNumber > 0))
                     || (playAggro && MyRandom.percentTrue(chanceToAttackToTrade) && humanLifeToDamageRatio > 1)) {
                 aiAggression = 4; // attack expecting to trade or damage player.
             } else if (MyRandom.percentTrue(chanceToAttackToTrade) && humanLifeToDamageRatio > 1
@@ -1281,7 +1505,7 @@ public class AiAttackController {
                     && (!tradeIfLowerLifePressure || (ai.getLifeLostLastTurn() + ai.getLifeLostThisTurn() <
                     defendingOpponent.getLifeLostLastTurn() + defendingOpponent.getLifeLostThisTurn()))) {
                 aiAggression = 4; // random (chance-based) attack expecting to trade or damage player.
-            } else if (ratioDiff >= 0 && this.attackers.size() > 1) {
+            } else if (ratioDiff >= 0 && attritionPool.size() > 1) {
                 aiAggression = 3; // attack expecting to make good trades or damage player.
             } else if (ratioDiff + outNumber >= -1 || aiLifeToPlayerDamageRatio > 1
                     || ratioDiff * -1 < turnsUntilDeathByUnblockable) {
