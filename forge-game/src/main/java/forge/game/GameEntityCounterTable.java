@@ -49,7 +49,10 @@ public class GameEntityCounterTable extends ForwardingTable<Optional<Player>, Ga
             put(o, object, map);
         }
         if (value > 0) {
-            return map.add(type, value);
+            // moxgate 0141: Guava's Multiset.add throws IllegalArgumentException past Integer.MAX_VALUE; counters saturate there (0040)
+            final int old = map.count(type);
+            map.add(type, Math.min(value, Integer.MAX_VALUE - old));
+            return old;
         }
         return map.remove(type, -value);
     }
@@ -64,7 +67,8 @@ public class GameEntityCounterTable extends ForwardingTable<Optional<Player>, Ga
     }
 
     public int totalValues() {
-        return values().stream().collect(Collectors.summingInt(Multiset::size));
+        // moxgate 0141: saturating (two entries at the int ceiling summed to a negative total)
+        return (int) Math.min(Integer.MAX_VALUE, values().stream().mapToLong(Multiset::size).sum());
     }
 
     /*
@@ -81,9 +85,11 @@ public class GameEntityCounterTable extends ForwardingTable<Optional<Player>, Ga
     public Map<GameEntity, Integer> filterTable(CounterType type, String valid, String validSource, Card host, CardTraitBase sa) {
         Map<GameEntity, Integer> result = columnMap().entrySet().stream().filter(gm -> gm.getKey().isValid(valid, host.getController(), host, sa))
             .collect(Collectors.groupingBy(gm -> gm.getKey(),
-                            Collectors.summingInt(gm -> gm.getValue().entrySet().stream().
+                            // moxgate 0141: summed as long and saturated (two entries at the int ceiling wrapped negative)
+                            Collectors.collectingAndThen(Collectors.summingLong(gm -> gm.getValue().entrySet().stream().
                                     filter(e -> validSource == null || (e.getKey().isPresent() && e.getKey().get().isValid(validSource, host.getController(), host, sa))).
-                                    mapToInt(e -> type == null ? e.getValue().size() : e.getValue().count(type)).sum())));
+                                    mapToLong(e -> type == null ? e.getValue().size() : e.getValue().count(type)).sum()),
+                                    sum -> (int) Math.min(Integer.MAX_VALUE, sum))));
         // entities that only received counters of other types must not count as matches
         result.values().removeIf(v -> v == 0);
         return result;
@@ -118,6 +124,24 @@ public class GameEntityCounterTable extends ForwardingTable<Optional<Player>, Ga
         }
         GameEntityCounterTable result = new GameEntityCounterTable();
         for (Map.Entry<GameEntity, Map<Optional<Player>, Multiset<CounterType>>> gm : columnMap().entrySet()) {
+            // moxgate patch 0004: cooperative kill chokepoint, same idiom as patch 0004's
+            // GameAction.checkStateEffects / CardLists.filter. Patch 0040 saturates counter
+            // addition at Integer.MAX_VALUE instead of letting it wrap negative and crash the
+            // worker (br-20260830-counter-overflow-crash) -- but a saturated stacked-doubler
+            // board (five "twice that many counters" replacements compounding across many
+            // affected permanents) now drives THIS loop, and every AddCounter replacement /
+            // CounterTypeAddedAll trigger it fires, through a very large amount of bookkeeping
+            // with no point anything can observe Thread.interrupt. Before this check the
+            // pre-0040 crash's replacement was a multi-minute CPU-pegged stall that a
+            // dispose/concede/watchdog interrupt could not touch -- worse for the player than
+            // the crash it replaced, since the session looked frozen instead of failing loud.
+            // See patch 0004's header for why an Error, not a bound on the loop: a cap on
+            // iteration count changes game rules (how many entities/replacements get applied);
+            // an interrupt chokepoint changes nothing about a legal run and only matters to one
+            // that has already been cancelled.
+            if (Thread.currentThread().isInterrupted()) {
+                throw new forge.game.InterruptedGameLoopError();
+            }
             Map<Optional<Player>, Multiset<CounterType>> values = gm.getValue();
 
             // ETB Counters are already handled in the Move Event

@@ -49,6 +49,19 @@ import java.util.stream.Collectors;
  */
 public class CardLists {
     /**
+     * moxgate patch 0004: cooperative kill chokepoint. Every AI read loop (mana combinatorics,
+     * attack evaluation, board scans) filters card lists constantly, so an interrupted thread —
+     * one whose game session was disposed or whose AI eval was cancelled — dies HERE instead of
+     * spinning a CPU core forever (Thread.stop is unavailable on modern Java; before this check
+     * an interrupt was simply ignored by a CPU-bound loop). Nanosecond-cheap on the hot path.
+     */
+    private static void checkInterruptKill() {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new forge.game.InterruptedGameLoopError();
+        }
+    }
+
+    /**
      * <p>
      * filterToughness.
      * </p>
@@ -328,14 +341,17 @@ public class CardLists {
      *         criteria; may be empty, but never null.
      */
     public static CardCollection filter(Iterable<Card> cardList, Predicate<Card> filt) {
+        checkInterruptKill(); // moxgate patch 0004
         return new CardCollection(IterableUtil.filter(cardList, filt));
     }
 
     public static CardCollection filter(Iterable<Card> cardList, Predicate<Card> f1, Predicate<Card> f2) {
+        checkInterruptKill(); // moxgate patch 0004
         return new CardCollection(IterableUtil.filter(cardList, f1.and(f2)));
     }
 
     public static CardCollection filter(Iterable<Card> cardList, Iterable<Predicate<Card>> filt) {
+        checkInterruptKill(); // moxgate patch 0004
         return new CardCollection(IterableUtil.filter(cardList, IterableUtil.and(filt)));
     }
 
@@ -351,6 +367,7 @@ public class CardLists {
      *         criteria; may be empty, but never null.
      */
     public static List<Card> filterAsList(Iterable<Card> cardList, Predicate<Card> filt) {
+        checkInterruptKill(); // moxgate patch 0004
         return Lists.newArrayList(IterableUtil.filter(cardList, filt));
     }
 

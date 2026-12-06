@@ -79,6 +79,105 @@ public class GameAction {
 
     private boolean holdCheckingStaticAbilities = false;
 
+    // moxgate (Forge Truth E4): why the NEXT zone change is being made, set by the site that knows
+    // (draw, mill, destroy, sacrifice, a state-based action) and consumed -- cleared -- by changeZone
+    // on entry, so a nested move of another card never inherits it. Announced on the
+    // GameEventCardChangeZone so no consumer has to walk the call stack to find out.
+    private ZoneChangeCause moveCause;
+
+    /** moxgate 0004: the pile component whose Moved replacement is being asked while a merged pile leaves the battlefield; it is in
+     *  no zone's card list. Set and cleared inside the one changeZone call; null at every action boundary. */
+    private Card seatedComponent;
+    /** moxgate 0004: where the seated component's pile was before it left (the battlefield), and whether the component is the pile's top card. */
+    private Zone seatedOrigin;
+    private boolean seatedIsTop;
+    /** moxgate 0004 (br-20261202-gql5o6): the melded permanent whose Moved replacement is being asked as it leaves the battlefield. When that
+     *  replacement sends it to the command zone (903.9b), its partner is not spun off by that nested move: it is left to the outer move,
+     *  which spins it off to the destination the permanent was really headed for ({@code meldSpinOffDeferred}). */
+    private Card meldLeaving;
+    private boolean meldSpinOffDeferred;
+
+    /** moxgate 0004: the seated pile component {@code asked} names (same card id), or null. ChangeZoneEffect's lookup falls back to it. */
+    public final Card getSeatedComponent(final Card asked) {
+        return seatedComponent != null && asked != null && seatedComponent.equals(asked) ? seatedComponent : null;
+    }
+
+    /** The other card of a melded permanent that left the battlefield: it goes to the permanent's destination as its own card. */
+    private void spinOffMeldPartner(final Card c, final Card copied, final Zone zoneFrom, final Zone zoneTo, final Integer position,
+            final SpellAbility cause, final Map<AbilityKey, Object> params) {
+        // Other melded card needs to go "above" or "below" if Library or Graveyard
+        Card unmeld = c.getMeldedWith();
+        //c.setMeldedWith(null);
+        ((PlayerZoneBattlefield)zoneFrom).removeFromMelded(unmeld);
+        Integer unmeldPosition = position;
+        if (unmeldPosition != null && (zoneTo.is(ZoneType.Library) || zoneTo.is(ZoneType.Graveyard))) {
+            // Ask controller if it wants to be on top or bottom of other meld.
+            unmeldPosition++;
+        }
+        // CR 123.5c
+        boolean unmeldKeepsStickers = copied.isStickered() && c.getOwner().getController()
+                .chooseCardToKeepStickers(new CardCollection(List.of(copied, unmeld))) == unmeld;
+        // moxgate 0004 (br-20261202-gql5o6): the two cards are separate objects (CR 713.8), so a commander's replacement (903.9b)
+        // moves only the commander card (903.9c): a commander partner is offered its own (the stock move below has none), and the
+        // other card goes where the permanent was headed even when the top card was sent to the command zone (see meldLeaving).
+        if (unmeld.isRealCommander() && !zoneTo.is(ZoneType.Command)
+                && runSeatedMoved(unmeld, unmeld, false, zoneFrom, zoneTo, cause, params) != ReplacementResult.NotReplaced) {
+            unmeld = null; // the commander partner went to the command zone instead, and that move recorded itself
+        } else {
+            unmeld = changeZone(null, zoneTo, unmeld, position, cause, params);
+            if (unmeldKeepsStickers && unmeld != null) {
+                unmeld.takeStickersFrom(copied);
+            }
+            storeChangesZoneAll(unmeld, zoneFrom, zoneTo, params);
+        }
+    }
+
+    /**
+     * moxgate 0004: runs the Moved replacement for one card that leaves the battlefield with others and is in no zone's card list (a
+     * component of a merged pile, or the partner of a melded permanent). A replacement's own ChangeZone (the commander ask, Rest in
+     * Peace) finds its card through game.getCardState, which only sees cards in a zone's list, so an accepted replacement moved nothing and
+     * the card was lost (br-20261106-lbvte7: a mutated commander bounced to hand existed in no zone). For the length of the ask the card is
+     * the "seated" component: ChangeZoneEffect finds it (getSeatedComponent), and the nested move treats it as coming from nowhere
+     * (changeZone), so it never joins the destination's card list, fires no zone event and records no arrival or departure. Its zone
+     * pointer is restored when nothing replaced it, so the arrival bookkeeping of the caller's real add is the stock one.
+     * {@code seated} is the object the replacement is offered (the top card's copy, CR 400.7; its ChangeZone only moves a card whose
+     * timestamp matches the one it was handed), {@code card} the component it stands for.
+     */
+    private ReplacementResult runSeatedMoved(final Card card, final Card seated, final boolean isTop, final Zone zoneFrom, final Zone zoneTo,
+            final SpellAbility cause, final Map<AbilityKey, Object> params) {
+        Map<AbilityKey, Object> repParams = AbilityKey.mapFromAffected(seated);
+        repParams.put(AbilityKey.CardLKI, card);
+        repParams.put(AbilityKey.Cause, cause);
+        repParams.put(AbilityKey.Origin, zoneFrom != null ? zoneFrom.getZoneType() : null);
+        repParams.put(AbilityKey.Destination, zoneTo.getZoneType());
+        if (params != null) {
+            repParams.putAll(params);
+        }
+        final Zone seatedPrevZone = seated.getZone();
+        final Card prevSeated = seatedComponent;
+        final Zone prevOrigin = seatedOrigin;
+        final boolean prevIsTop = seatedIsTop;
+        seatedComponent = seated;
+        seatedOrigin = zoneFrom;
+        seatedIsTop = isTop;
+        seated.setZone(zoneTo);
+        ReplacementResult repres = null;
+        try {
+            repres = game.getReplacementHandler().run(ReplacementType.Moved, repParams);
+        } finally {
+            // the previous seat comes back (an ask can nest), and an ask that threw puts the pointer back too
+            seatedComponent = prevSeated;
+            seatedOrigin = prevOrigin;
+            seatedIsTop = prevIsTop;
+            if (repres == null || repres == ReplacementResult.NotReplaced) {
+                seated.setZone(seatedPrevZone);
+            }
+        }
+        return repres;
+    }
+    // The state-based action that put each permanent on this pass's noRegCreats list into the graveyard.
+    private final Map<Card, ZoneChangeCause> sbaCauses = new HashMap<>();
+
     private final static Comparator<StaticAbility> effectOrder = Comparator.comparing(StaticAbility::isCharacteristicDefining).reversed()
             .thenComparing(StaticAbility::getTimestamp);
 
@@ -89,12 +188,53 @@ public class GameAction {
     public Card changeZone(final Zone zoneFrom, Zone zoneTo, final Card c, Integer position, SpellAbility cause) {
         return changeZone(zoneFrom, zoneTo, c, position, cause, null);
     }
-    private Card changeZone(final Zone zoneFrom, Zone zoneTo, final Card c, Integer position, SpellAbility cause, Map<AbilityKey, Object> params) {
+
+    /** moxgate (Forge Truth E4): the next zone change this action makes is made because of {@code why}.
+     *  Call inside try/finally and clear with {@code setMoveCause(null)}: a move that never reaches
+     *  changeZone (a replaced one) must not leave it armed. */
+    public final void setMoveCause(final ZoneChangeCause why) {
+        moveCause = why;
+    }
+
+    private ZoneChangeCause takeMoveCause() {
+        final ZoneChangeCause why = moveCause;
+        moveCause = null;
+        return why == null ? ZoneChangeCause.NONE : why;
+    }
+
+    /** moxgate: a move no site labelled, made while an ability resolves (or is paid), is an EFFECT move that names
+     *  the ability's host card ("Eternal Witness returned a card", a bounce land's trigger). A card moved by its own
+     *  ability (a spell resolving to the graveyard, a self-bounce) names nothing: that is not a cause worth saying. */
+    private static ZoneChangeCause withEffectCause(final ZoneChangeCause why, final SpellAbility cause, final Card moved) {
+        if (why.kind() != ZoneChangeCause.Kind.OTHER || cause == null) {
+            return why;
+        }
+        final Card host = cause.getHostCard();
+        if (host == null || host.getId() == moved.getId()) {
+            return why;
+        }
+        return ZoneChangeCause.of(ZoneChangeCause.Kind.EFFECT, null, host);
+    }
+
+    private Card changeZone(final Zone zoneFromIn, Zone zoneTo, final Card c, Integer position, SpellAbility cause, Map<AbilityKey, Object> params) {
+        // moxgate 0004: a seated pile component (see seatedComponent) only stood in zoneFromIn for the replacement's ask: it moves
+        // from nowhere, so no leave-zone effect, record or event fires for a zone it was never in.
+        final Zone zoneFrom = seatedComponent != null && seatedComponent == c ? null : zoneFromIn;
+        final ZoneChangeCause why = withEffectCause(takeMoveCause(), cause, c);
         // 111.11. A copy of a permanent spell becomes a token as it resolves.
         // The token has the characteristics of the spell that became that token.
         // The token is not “created” for the purposes of any replacement effects or triggered abilities that refer to creating a token.
         if (c.isCopiedSpell() && zoneTo.is(ZoneType.Battlefield) && c.isPermanent() && cause != null && cause.isSpell() && c.equals(cause.getHostCard())) {
-            c.setGamePieceType(GamePieceType.TOKEN);
+            // moxgate patch 0070 (br-20261111-copied-permanent-spells-skip-token-cap): this is the one place a spell copy BECOMES a
+            // token, so it is where the per-player cap has to look. A copy with no room is not turned into a token: it stays a
+            // copied spell and falls into the branch below, which removes it from the stack and ends it (CR 707.10a: a copy of a
+            // spell that is anywhere but the stack ceases to exist). It never entered, so nothing enters, leaves or dies.
+            final Player tokenOwner = zoneTo.getPlayer();
+            if (tokenOwner == null || TokenLimit.roomFor(tokenOwner) > 0) {
+                c.setGamePieceType(GamePieceType.TOKEN);
+            } else {
+                TokenLimit.logSkipped(game, TokenLimit.noteSkipped(null, tokenOwner, c.getName(), 1));
+            }
         }
 
         if (c.isCopiedSpell() || (c.isImmutable() && zoneTo.is(ZoneType.Exile))) {
@@ -108,10 +248,21 @@ public class GameAction {
 
         // dev mode
         if (zoneFrom == null && !c.isToken()) {
-            zoneTo.add(c, position, CardCopyService.getLKICopy(c));
+            final Card devLki = CardCopyService.getLKICopy(c);
+            zoneTo.add(c, position, devLki);
+            if (seatedComponent != null && seatedComponent == c && seatedOrigin != null) {
+                // moxgate 0004: a redirected pile component (a commander sent to the command zone, 903.9b) DID leave the battlefield
+                // (CR 400.7, 702.140e): it is recorded exactly as the same card moving alone would be. The pile's top card is
+                // already recorded by the pile's own move (LKI, left-this-turn), so only the other components are added here.
+                if (!seatedIsTop) {
+                    game.addChangeZoneLKIInfo(devLki);
+                    game.addLeftBattlefieldThisTurn(devLki);
+                }
+                storeChangesZoneAll(c, seatedOrigin, zoneTo, params);
+            }
             checkStaticAbilities();
             game.getTriggerHandler().registerActiveTrigger(c, true);
-            game.fireEvent(new GameEventCardChangeZone(c, zoneFrom, zoneTo));
+            game.fireEvent(new GameEventCardChangeZone(c, zoneFrom, zoneTo, why));
             return c;
         }
 
@@ -309,7 +460,10 @@ public class GameAction {
             table = new GameEntityCounterTable();
         }
 
-        if (!suppress) {
+        // moxgate 0004 (br-20261201-x3yau6): a card FOUND by a library search is a real zone change for replacement effects even
+        // when it stays in the library (put on top: Worldly / Vampiric Tutor), so Opposition Agent can exile it instead (CR 614.1).
+        final boolean foundBySearch = params != null && Boolean.TRUE.equals(params.get(AbilityKey.FoundSearchingLibrary));
+        if (!suppress || foundBySearch) {
             // Temporary disable commander replacement effect
             // 903.9a
             if (fromBattlefield && !toBattlefield && c.isCommander() && c.hasMergedCard()) {
@@ -335,8 +489,25 @@ public class GameAction {
             if (zoneFrom == null || zoneFrom.is(ZoneType.None)) {
                 copied.getOwner().addInboundToken(copied);
             }
-            ReplacementResult repres = game.getReplacementHandler().run(ReplacementType.Moved, repParams);
+            final Card prevMeldLeaving = meldLeaving;
+            final boolean prevDeferred = meldSpinOffDeferred;
+            if (fromBattlefield && !toBattlefield && c.getMeldedWith() != null) {
+                meldLeaving = c;
+                meldSpinOffDeferred = false;
+            }
+            final ReplacementResult repres;
+            final boolean partnerDeferred;
+            try {
+                repres = game.getReplacementHandler().run(ReplacementType.Moved, repParams);
+            } finally {
+                partnerDeferred = meldLeaving == c && meldSpinOffDeferred;
+                meldLeaving = prevMeldLeaving;
+                meldSpinOffDeferred = prevDeferred;
+            }
             copied.getOwner().removeInboundToken(copied);
+            if (partnerDeferred) {
+                spinOffMeldPartner(c, copied, zoneFrom, zoneTo, position, cause, params);
+            }
 
             if (repres != ReplacementResult.NotReplaced && repres != ReplacementResult.Updated) {
                 // reset failed manifested Cards back to original
@@ -479,7 +650,25 @@ public class GameAction {
                 }
 
                 // CR 607.2q linked ability can find cards exiled as cost while it was a spell
-                copied.addExiledCards(c.getExiledCards());
+                // moxgate 0004: but NOT what a cast TRIGGER exiled (cascade, discover, a granted cascade whose card keeps pointing at
+                // the granting permanent so the list is never cleaned): that is the trigger's own exile (CR 607.2a: a linked ability
+                // finds what its partner exiled), and most of it is already back in a library. What the spell's cost or the card's
+                // own "as it enters" replacement exiled (Sutured Ghoul) stays. A card that is no longer in exile is no longer
+                // "exiled with" anything (CR 400.7).
+                // (A permanent spell moves as the same object, so the others are removed from its list, not just left out of a copy.)
+                final CardCollection exiledAsCost = new CardCollection();
+                for (final Card exiled : c.getExiledCards()) {
+                    final SpellAbility exiledBy = exiled.getExiledSA();
+                    if (exiledBy != null && !exiledBy.isTrigger() && exiled.isInZone(ZoneType.Exile)) {
+                        exiledAsCost.add(exiled);
+                    }
+                }
+                for (final Card exiled : new CardCollection(copied.getExiledCards())) {
+                    if (!exiledAsCost.contains(exiled)) {
+                        copied.removeExiledCard(exiled);
+                    }
+                }
+                copied.addExiledCards(exiledAsCost);
             }
 
             if (cause != null && cause.isCraft() && toBattlefield) { // retain cards crafted while ETB transformed
@@ -487,6 +676,7 @@ public class GameAction {
             }
         }
 
+        Zone topRedirectedTo = null;
         if (mergedCards != null) {
             // Move components of merged permanent here
             // Also handle 723.3e and 903.9a
@@ -495,27 +685,36 @@ public class GameAction {
             // Change zone of original card so components isToken() and isCommander() return correct value
             // when running replacement effects here
             c.setZone(zoneTo);
+            // moxgate 0004: the pile is gone; a copy made of this card while a replacement moves it (see below) must not
+            // inherit the pile's component list (CardCopyService.copyCard copies it), or a commander put into the command
+            // zone would still read as merged.
+            copied.clearMergedCards();
             for (final Card card : mergedCards) {
                 if (card.isRealCommander()) {
                     card.setMoveToCommandZone(true);
                 }
                 // CR 727.3e & 903.9a
                 if (wasToken && !card.isRealToken() || card.isRealCommander()) {
-                    Map<AbilityKey, Object> repParams = AbilityKey.mapFromAffected(card);
-                    repParams.put(AbilityKey.CardLKI, card);
-                    repParams.put(AbilityKey.Cause, cause);
-                    repParams.put(AbilityKey.Origin, zoneFrom != null ? zoneFrom.getZoneType() : null);
-                    repParams.put(AbilityKey.Destination, zoneTo.getZoneType());
-
-                    if (params != null) {
-                        repParams.putAll(params);
+                    // moxgate 0004: the object that would arrive is the copy for the top card (a new object, CR 400.7, with its own
+                    // game timestamp), so the replacement is offered THAT object: its ChangeZone only moves a card whose
+                    // timestamp matches the one it was handed.
+                    final Card seated = card == c ? copied : card;
+                    final ReplacementResult repres = runSeatedMoved(card, seated, card == c, zoneFrom, zoneTo, cause, params);
+                    if (repres != ReplacementResult.NotReplaced) {
+                        if (card == c) {
+                            topRedirectedTo = seated.getZone(); // the object that would arrive went where the replacement sent it
+                        }
+                        if (card != c) { // the stock add below normalizes a component that arrives; the redirected one arrives the same way
+                            card.setState(CardStateName.Original, false);
+                            card.setBackSide(false);
+                            card.updateStateForView();
+                        }
+                        continue;
                     }
-
-                    ReplacementResult repres = game.getReplacementHandler().run(ReplacementType.Moved, repParams);
-                    if (repres != ReplacementResult.NotReplaced) continue;
                 }
                 if (card == c) {
                     storeChangesZoneAll(copied, zoneFrom, zoneTo, params);
+                    turnFaceDownBeforeExile(copied, zoneTo, cause); // moxgate 0004: see turnFaceDownBeforeExile
                     zoneTo.add(copied, position, toBattlefield ? null : lastKnownInfo); // the modified state of the card is also reported here (e.g. for Morbid + Awaken)
                 } else {
                     storeChangesZoneAll(card, zoneFrom, zoneTo, params);
@@ -533,6 +732,7 @@ public class GameAction {
             }
             // "enter the battlefield as a copy" - apply code here
             // but how to query for input here and continue later while the callers assume synchronous result?
+            turnFaceDownBeforeExile(copied, zoneTo, cause); // moxgate 0004: see turnFaceDownBeforeExile
             zoneTo.add(copied, position, toBattlefield ? null : lastKnownInfo); // the modified state of the card is also reported here (e.g. for Morbid + Awaken)
             c.setZone(zoneTo);
         }
@@ -560,6 +760,7 @@ public class GameAction {
 
         // we don't want always trigger before counters are placed
         game.getTriggerHandler().suppressMode(TriggerType.Always);
+        try { // moxgate 0004: released in a finally so an exception cannot leave it set for the rest of the game.
         // Need to apply any static effects to produce correct triggers
         checkStaticAbilities();
 
@@ -570,8 +771,9 @@ public class GameAction {
 
         // do ETB counters after zone add
         table.replaceCounterEffect(game, null, true, true, params);
-
-        game.getTriggerHandler().clearSuppression(TriggerType.Always);
+        } finally {
+            game.getTriggerHandler().clearSuppression(TriggerType.Always);
+        }
 
         // update static abilities after etb counters have been placed
         checkStaticAbilities();
@@ -594,7 +796,7 @@ public class GameAction {
         }
 
         // play the change zone sound
-        game.fireEvent(new GameEventCardChangeZone(c, zoneFrom, zoneTo));
+        game.fireEvent(new GameEventCardChangeZone(c, zoneFrom, zoneTo, why));
 
         game.getTriggerHandler().clearActiveTriggers(copied, null);
         game.getTriggerHandler().registerActiveTrigger(copied, false);
@@ -604,7 +806,7 @@ public class GameAction {
             runParams.put(AbilityKey.CardLKI, lastKnownInfo);
             runParams.put(AbilityKey.Cause, cause);
             runParams.put(AbilityKey.Origin, zoneFrom != null ? zoneFrom.getZoneType().name() : null);
-            runParams.put(AbilityKey.Destination, zoneTo.getZoneType().name());
+            runParams.put(AbilityKey.Destination, (topRedirectedTo != null ? topRedirectedTo : zoneTo).getZoneType().name());
             runParams.put(AbilityKey.IndividualCostPaymentInstance, game.costPaymentStack.peek());
             runParams.put(AbilityKey.MergedCards, mergedCards);
             if (params != null) {
@@ -643,23 +845,11 @@ public class GameAction {
             }
             // Spin off Melded card
             if (c.getMeldedWith() != null) {
-                // Other melded card needs to go "above" or "below" if Library or Graveyard
-                Card unmeld = c.getMeldedWith();
-                //c.setMeldedWith(null);
-                ((PlayerZoneBattlefield)zoneFrom).removeFromMelded(unmeld);
-                Integer unmeldPosition = position;
-                if (unmeldPosition != null && (zoneTo.is(ZoneType.Library) || zoneTo.is(ZoneType.Graveyard))) {
-                    // Ask controller if it wants to be on top or bottom of other meld.
-                    unmeldPosition++;
+                if (meldLeaving != null && meldLeaving.getId() == c.getId() && zoneTo.is(ZoneType.Command)) {
+                    meldSpinOffDeferred = true; // moxgate 0004: the commander replacement sent this card to the command zone, see meldLeaving
+                } else {
+                    spinOffMeldPartner(c, copied, zoneFrom, zoneTo, position, cause, params);
                 }
-                // CR 123.5c
-                boolean unmeldKeepsStickers = copied.isStickered() && c.getOwner().getController()
-                        .chooseCardToKeepStickers(new CardCollection(List.of(copied, unmeld))) == unmeld;
-                unmeld = changeZone(null, zoneTo, unmeld, position, cause, params);
-                if (unmeldKeepsStickers && unmeld != null) {
-                    unmeld.takeStickersFrom(copied);
-                }
-                storeChangesZoneAll(unmeld, zoneFrom, zoneTo, params);
             }
         } else if (toBattlefield) {
             for (Player p : game.getPlayers()) {
@@ -675,6 +865,16 @@ public class GameAction {
         }
 
         return copied;
+    }
+
+    // moxgate 0004: a card exiled face down ARRIVES face down (ExileFaceDown / FaceDown effects, hideaway, foretell, Heist). The effects
+    // turn it over only after moveTo returns, so the zone add and GameEventCardChangeZone fired with the real name and every seat's
+    // board frame read it in exile. Turned here (after the reset above, before the add); the effects' own later turnFaceDown is a no-op.
+    private static void turnFaceDownBeforeExile(final Card copied, final Zone zoneTo, final SpellAbility cause) {
+        if (cause != null && zoneTo.is(ZoneType.Exile) && (cause.hasParam("ExileFaceDown") || cause.hasParam("FaceDown")
+                || cause.isForetelling() || cause.getApi() == ApiType.Heist)) {
+            copied.turnFaceDown(true);
+        }
     }
 
     private Card setupStaticEffect(Card copied, SpellAbility cause) {
@@ -962,9 +1162,12 @@ public class GameAction {
 
     public final void moveToCommand(final Card effect, final SpellAbility sa) {
         game.getTriggerHandler().suppressMode(TriggerType.ChangesZone);
-        moveTo(ZoneType.Command, effect, sa, null);
-        effect.updateStateForView();
-        game.getTriggerHandler().clearSuppression(TriggerType.ChangesZone);
+        try { // moxgate 0004: released in a finally so an exception cannot leave it set for the rest of the game.
+            moveTo(ZoneType.Command, effect, sa, null);
+            effect.updateStateForView();
+        } finally {
+            game.getTriggerHandler().clearSuppression(TriggerType.ChangesZone);
+        }
     }
 
     public void ceaseToExist(Card c, boolean skipTrig) {
@@ -1012,7 +1215,27 @@ public class GameAction {
         }
     }
 
+    // moxgate 0132: cards whose controllerChangeZoneCorrection is on the stack right now (identity, not equals).
+    private final Set<Card> zoneCorrectionsRunning = Collections.newSetFromMap(new IdentityHashMap<>());
+
     public final void controllerChangeZoneCorrection(final Card c) {
+        // moxgate 0132: a nested correction of the card already being corrected is always spurious. The outer call is mid-way
+        // through "run Game Commands early" and has not moved the card yet, so the nested one sees the same zone and the same
+        // not-yet-cleared Card.changeControllerCommandList and runs the same commands again: a gain-control command whose
+        // target is its own source (Roil Elemental targeting itself) re-entered here forever (StackOverflowError, production
+        // 2026-11-13), and once the commands stop recursing the nested call's list.clear() breaks the outer loop
+        // (ConcurrentModificationException). Skipping the nested call leaves the outer one to finish exactly as stock would.
+        if (!zoneCorrectionsRunning.add(c)) {
+            return;
+        }
+        try {
+            controllerChangeZoneCorrectionOnce(c);
+        } finally {
+            zoneCorrectionsRunning.remove(c);
+        }
+    }
+
+    private void controllerChangeZoneCorrectionOnce(final Card c) {
         System.out.println("Correcting zone for " + c.toString());
         final Zone oldBattlefield = game.getZoneOf(c);
 
@@ -1044,6 +1267,7 @@ public class GameAction {
         c.runChangeControllerCommands();
 
         game.getTriggerHandler().suppressMode(TriggerType.ChangesZone);
+        try { // moxgate 0004: released in a finally so an exception cannot leave it set for the rest of the game.
 
         oldBattlefield.remove(c);
         newBattlefield.add(c);
@@ -1057,8 +1281,9 @@ public class GameAction {
         final Map<AbilityKey, Object> runParams = AbilityKey.mapFromCard(c);
         runParams.put(AbilityKey.OriginalController, original);
         game.getTriggerHandler().runTrigger(TriggerType.ChangesController, runParams, false);
-
-        game.getTriggerHandler().clearSuppression(TriggerType.ChangesZone);
+        } finally {
+            game.getTriggerHandler().clearSuppression(TriggerType.ChangesZone);
+        }
     }
 
     // Temporarily disable (if mode = true) actively checking static abilities.
@@ -1072,8 +1297,48 @@ public class GameAction {
 
     // This doesn't check layers or if the ability gets removed by other effects
     public boolean hasStaticAbilityAffectingZone(ZoneType zone, StaticAbilityLayer layer) {
+        // moxgate 0004 (perf, static gate order; counters and switch in MoxStaticPassStats, see 0114): the stock order evaluated
+        // checkConditions (zone check plus IsPresent / Condition filters) for EVERY static on the board, once per spell ability the
+        // AI enumerates. All three tests are side-effect-free reads, so the answer is the same in any order; the cheap ones go first.
+        final boolean fast = hasStaticAbilityAffectingZoneCheapFirst(zone, layer);
+        if (MoxStaticPassStats.verify && MoxStaticPassStats.gateReorder) {
+            final boolean stock = hasStaticAbilityAffectingZoneStock(zone, layer);
+            if (stock != fast) {
+                MoxStaticPassStats.VERIFY_MISMATCHES.incrementAndGet();
+                throw new AssertionError("hasStaticAbilityAffectingZone(" + zone + ", " + layer + "): cheap-first=" + fast + " stock=" + stock);
+            }
+        }
+        return fast;
+    }
+
+    private boolean hasStaticAbilityAffectingZoneCheapFirst(ZoneType zone, StaticAbilityLayer layer) {
+        if (!MoxStaticPassStats.gateReorder) {
+            return hasStaticAbilityAffectingZoneStock(zone, layer);
+        }
         for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
             for (final StaticAbility stAb : ca.getStaticAbilities()) {
+                if (!stAb.checkMode(StaticAbilityMode.Continuous)) {
+                    continue;
+                }
+                if (layer != null && !stAb.getLayers().contains(layer)) {
+                    continue;
+                }
+                if (!ZoneType.listValueOf(stAb.getParamOrDefault("AffectedZone", ZoneType.Battlefield.toString())).contains(zone)) {
+                    continue;
+                }
+                MoxStaticPassStats.GATE_CONDITION_EVALS.incrementAndGet();
+                if (stAb.checkConditions(StaticAbilityMode.Continuous)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean hasStaticAbilityAffectingZoneStock(ZoneType zone, StaticAbilityLayer layer) {
+        for (final Card ca : game.getCardsIn(ZoneType.STATIC_ABILITIES_SOURCE_ZONES)) {
+            for (final StaticAbility stAb : ca.getStaticAbilities()) {
+                MoxStaticPassStats.GATE_CONDITION_EVALS.incrementAndGet(); // moxgate 0004 (perf counters, see 0114)
                 if (!stAb.checkConditions(StaticAbilityMode.Continuous)) {
                     continue;
                 }
@@ -1098,13 +1363,35 @@ public class GameAction {
         checkStaticAbilities(runEvents, affectedCards, preList, null);
     }
     public final void checkStaticAbilities(final boolean runEvents, final Set<Card> affectedCards, final CardCollectionView preList, final Set<Card> enteringWith) {
+        // moxgate patch 0004 (br-20261103-runaway-guard-slow-unwind, shape s120): cooperative kill chokepoint on the
+        // static-ability sweep. The AI's spell listing (ComputerUtilAbility.getSpellAbilities -> Card.getAllPossibleAbilities)
+        // reaches this loop over every static ability on the board, and it crossed neither CardLists.filter nor
+        // checkStateEffects, so RunawayGuard's interrupt found nothing to land on. Before the on-hold early return, which
+        // is the cheap path a bulk move takes thousands of times and must not hide a kill.
+        if (Thread.currentThread().isInterrupted()) {
+            throw new forge.game.InterruptedGameLoopError();
+        }
         if (isCheckingStaticAbilitiesOnHold()) {
             return;
         }
         if (game.isGameOver()) {
             return;
         }
+        // moxgate 0004 (perf counters for patch 0114, alt-cost static recompute): pass counters for the alt-cost static-recompute count tests (a no-op in production).
+        if (preList.isEmpty()) {
+            MoxStaticPassStats.FULL_PASSES.incrementAndGet();
+        } else {
+            MoxStaticPassStats.TARGETED_PASSES.incrementAndGet();
+        }
+        // moxgate 0004 (perf, epoch; class GameEpoch in 0114): the staticPassSkip consumer. Whole-board passes only; a targeted pass (non-empty
+        // pre-list) never consults the epoch. Counts would-skip / ran, and returns here only when skipping is on for this game (default OFF).
+        final boolean epochPass = preList.isEmpty();
+        boolean epochOk = false;
+        if (epochPass && game.epoch().onPassEntry()) {
+            return;
+        }
         game.getTracker().freeze(); //prevent views flickering during while updating for state-based effects
+        try { // moxgate 0004: freeze bracket is exception-safe (try/finally); a leaked freeze blanks every new card view (br-20261023-hand-face-down).
 
         final Map<StaticAbilityLayer, Set<Card>> affectedPerLayer = Maps.newHashMap();
 
@@ -1291,7 +1578,13 @@ public class GameAction {
         if (runEvents && !affectedCards.isEmpty()) {
             game.fireEvent(new GameEventCardStatsChanged(affectedCards));
         }
-        game.getTracker().unfreeze();
+        epochOk = true;
+        } finally {
+            game.getTracker().unfreeze();
+            if (epochPass) {
+                game.epoch().onPassExit(epochOk); // moxgate 0004 (perf, epoch)
+            }
+        }
     }
 
     private StaticAbility findStaticAbilityToApply(StaticAbilityLayer layer, List<StaticAbility> staticsForLayer, CardCollectionView preList, Map<StaticAbility, CardCollectionView> affectedPerAbility,
@@ -1422,15 +1715,53 @@ public class GameAction {
         return checkStateEffects(runEvents, Sets.newHashSet());
     }
     public boolean checkStateEffects(final boolean runEvents, final Set<Card> affectedCards) {
+        // moxgate 0004 (ThrowRecovery, owner 2026-11-11: one throw must not end the game): a state-based check is outside every stack
+        // object, so a throw here used to end the game. The pass that threw is skipped and reports nothing performed (so no caller
+        // loops on it); whatever it left undone is looked at again by the next check. Off (rethrown) until the host enables
+        // containment, and always for a simulated game.
+        final boolean holdWas = holdCheckingStaticAbilities;
+        try {
+            return checkStateEffectsPasses(runEvents, affectedCards);
+        } catch (final RuntimeException ex) {
+            if (!game.getStack().throwRecovery().contain(ex, "stateBasedActions", null)) {
+                throw ex;
+            }
+            holdCheckingStaticAbilities = holdWas;
+            sbaCauses.clear();
+            return false;
+        }
+    }
+
+    /** moxgate 0004: one state-based action of {@code c} threw; contain it (once per card and game it also writes the log row) or rethrow. */
+    private void sbaSkipped(final RuntimeException ex, final Card c, final Set<Card> faulted) {
+        if (!game.getStack().throwRecovery().contain(ex, "stateBasedActions", c)) {
+            throw ex;
+        }
+        faulted.add(c);
+        if (sbaReported.add(c.getId())) {
+            try {
+                forge.game.trigger.WrappedAbility.didNothingRow(c.getController(), c, "error");
+            } catch (final RuntimeException rowFailed) {
+                // the row is a courtesy: never let it undo the containment
+            }
+        }
+    }
+
+    private final Set<Integer> sbaReported = new HashSet<>();
+
+    private boolean checkStateEffectsPasses(final boolean runEvents, final Set<Card> affectedCards) {
+        // moxgate patch 0004: cooperative kill chokepoint. Every loop that MUTATES game state
+        // (simulation, resolution, AI what-if evaluation) passes through here constantly; an
+        // interrupted thread (disposed session / cancelled AI eval) dies here instead of
+        // spinning a CPU core forever. Complements the read-path check in CardLists.filter.
+        if (Thread.currentThread().isInterrupted()) {
+            throw new forge.game.InterruptedGameLoopError();
+        }
         // check game over early for win conditions such as Platinum Angel + Hurricane lethal for both players
         checkGameOverCondition();
         if (game.isGameOver()) {
             return false;
         }
-
-        final boolean refreeze = game.getStack().isFrozen();
-        game.getStack().setFrozen(true);
-        game.getTracker().freeze(); //prevent views flickering during while updating for state-based effects
 
         // do this multiple times, sometimes creatures/permanents will survive when they shouldn't
         boolean performedSBA = false;
@@ -1438,6 +1769,13 @@ public class GameAction {
         boolean orderedNoRegCreats = false;
         boolean orderedSacrificeList = false;
 
+        final boolean refreeze = game.getStack().isFrozen();
+        game.getStack().setFrozen(true);
+        try { // moxgate 0004: released in a finally so an exception cannot leave it set for the rest of the game. (a stack left frozen never resolves anything again)
+
+        final Set<Card> sbaFaulted = new HashSet<>(); // moxgate 0004: cards whose state-based action threw in THIS check; skipped for its later passes
+        game.getTracker().freeze(); //prevent views flickering during while updating for state-based effects
+        try { // moxgate 0004: freeze bracket is exception-safe (try/finally); a leaked freeze blanks every new card view (br-20261023-hand-face-down).
         for (int q = 0; q < 9; q++) {
             boolean checkAgain = false;
             CardCollection cardsToUpdateLKI = new CardCollection();
@@ -1466,12 +1804,17 @@ public class GameAction {
                 }
             }
             CardCollection noRegCreats = new CardCollection();
+            sbaCauses.clear();
             CardCollection desCreats = null;
             CardCollection unAttachList = new CardCollection();
             CardCollection sacrificeList = new CardCollection();
             PlayerCollection spaceSculptors = new PlayerCollection();
             for (final Card c : game.getCardsIn(ZoneType.Battlefield)) {
+                if (sbaFaulted.contains(c)) {
+                    continue;
+                }
                 boolean checkAgainCard = false;
+                try { // moxgate 0004 (ThrowRecovery): this card's state-based actions threw; skip it for the rest of the check
                 if (c.hasKeyword(Keyword.SPACE_SCULPTOR)) {
                     spaceSculptors.add(c.getController());
                 }
@@ -1479,6 +1822,7 @@ public class GameAction {
                     // Rule 704.5f - Put into grave (no regeneration) for toughness <= 0
                     if (c.getNetToughness() <= 0) {
                         noRegCreats.add(c);
+                        sbaCauses.putIfAbsent(c, ZoneChangeCause.of(ZoneChangeCause.Kind.STATE_BASED, "toughnessZero", null));
                         checkAgainCard = true;
                     } else if (c.hasKeyword(Keyword.INDESTRUCTIBLE)) {
                         //702.12b. A permanent with indestructible can't be destroyed.
@@ -1507,10 +1851,14 @@ public class GameAction {
                 }
 
                 checkAgainCard |= stateBasedAction_Saga(c, sacrificeList);
+                final int sbaFrom = noRegCreats.size();
                 checkAgainCard |= stateBasedAction_Battle(c, noRegCreats);
+                tagStateBased(noRegCreats, sbaFrom, "battle");
                 checkAgainCard |= stateBasedAction_Role(c, unAttachList);
                 checkAgainCard |= stateBasedAction704_attach(c, unAttachList);
+                final int contraptionFrom = noRegCreats.size();
                 checkAgainCard |= stateBasedAction_Contraption(c, noRegCreats);
+                tagStateBased(noRegCreats, contraptionFrom, "contraption");
 
                 checkAgainCard |= stateBasedAction704_5q(c); // annihilate +1/+1 counters with -1/-1 ones
 
@@ -1535,7 +1883,12 @@ public class GameAction {
                 // cleanup aura
                 if (c.isAura() && c.isInPlay() && !c.isEnchanting()) {
                     noRegCreats.add(c);
+                    sbaCauses.putIfAbsent(c, ZoneChangeCause.of(ZoneChangeCause.Kind.STATE_BASED, "auraIllegal", null));
                     checkAgainCard = true;
+                }
+                } catch (final RuntimeException ex) {
+                    sbaSkipped(ex, c, sbaFaulted);
+                    checkAgainCard = false;
                 }
                 if (checkAgainCard) {
                     cardsToUpdateLKI.add(c);
@@ -1548,6 +1901,7 @@ public class GameAction {
                 // cleanup aura
                 if (u.isAura() && u.isInPlay() && !u.isEnchanting()) {
                     noRegCreats.add(u);
+                    sbaCauses.putIfAbsent(u, ZoneChangeCause.of(ZoneChangeCause.Kind.STATE_BASED, "auraIllegal", null));
                     checkAgain = true;
                 }
             }
@@ -1582,7 +1936,9 @@ public class GameAction {
             }
 
             // 704.5m World rule
+            final int worldFrom = noRegCreats.size();
             checkAgain |= handleWorldRule(noRegCreats);
+            tagStateBased(noRegCreats, worldFrom, "worldRule");
 
             // only check static abilities once after destroying all the creatures
             // (e.g. helpful for Erebos's Titan and another creature dealing lethal damage to each other simultaneously)
@@ -1593,8 +1949,14 @@ public class GameAction {
                 orderedNoRegCreats = true;
             }
             for (Card c : noRegCreats) {
-                sacrificeDestroy(c, null, mapParams);
+                try { // moxgate 0004 (ThrowRecovery): see the battlefield scan
+                sacrificeDestroy(c, null, mapParams,
+                        sbaCauses.getOrDefault(c, ZoneChangeCause.of(ZoneChangeCause.Kind.STATE_BASED, null, null)));
+                } catch (final RuntimeException ex) {
+                    sbaSkipped(ex, c, sbaFaulted);
+                }
             }
+            sbaCauses.clear();
 
             if (desCreats != null) {
                 if (desCreats.size() > 1 && !orderedDesCreats) {
@@ -1605,7 +1967,11 @@ public class GameAction {
                     orderedDesCreats = true;
                 }
                 for (Card c : desCreats) {
+                    try { // moxgate 0004 (ThrowRecovery): see the battlefield scan
                     destroy(c, null, true, mapParams);
+                    } catch (final RuntimeException ex) {
+                        sbaSkipped(ex, c, sbaFaulted);
+                    }
                 }
             }
 
@@ -1639,8 +2005,9 @@ public class GameAction {
                 break; // do not continue the loop
             }
         } // for q=0;q<9
-
-        game.getTracker().unfreeze();
+        } finally {
+            game.getTracker().unfreeze();
+        }
 
         if (runEvents && !affectedCards.isEmpty()) {
             game.fireEvent(new GameEventCardStatsChanged(affectedCards));
@@ -1658,9 +2025,10 @@ public class GameAction {
         // trigger reset above will activate the copy's Always trigger, which needs to be triggered at
         // this point.
         checkStaticAbilities(false, affectedCards, CardCollection.EMPTY);
-
-        if (!refreeze) {
-            game.getStack().unfreezeStack();
+        } finally {
+            if (!refreeze) {
+                game.getStack().unfreezeStack();
+            }
         }
 
         // Run all commands that are queued to run after state based actions are checked
@@ -1951,7 +2319,18 @@ public class GameAction {
             reason = GameEndReason.WinsGameSpellEffect;
             for (Player pl : allPlayers) {
                 // CR 810.8a: the winner's teammates win with them
-                if (p.getSharedTeam().contains(pl)) {
+                if (p.getSharedFateTeam().contains(pl)) {
+                    continue;
+                }
+                // moxgate: a player's win is their TEAM's win (CR 810.8a), so only the winner's OPPONENTS lose; the
+                // teammates stay in the game and are recorded as winners by Game.setGameOver (onGameOver). Stock
+                // marked every other player as losing. isOpponentOf is true for a player with no team (team < 0),
+                // so a free-for-all game is unchanged.
+                if (!p.isOpponentOf(pl)) {
+                    continue;
+                }
+                // moxgate 0004 treachery (907.8e): a player's alternate win is their whole hidden team's; everyone else loses
+                if (game.getRules().isTreachery() && IdentityRules.sameTeam(IdentityRules.teamRole(p), IdentityRules.teamRole(pl))) {
                     continue;
                 }
 
@@ -1981,7 +2360,7 @@ public class GameAction {
         // CR 810.8a: a player who loses takes their team out with them
         if (losers != null) {
             for (Player p : Lists.newArrayList(losers)) {
-                for (Player mate : p.getSharedTeam()) {
+                for (Player mate : p.getSharedFateTeam()) {
                     if (losers.contains(mate) || mate.hasLost()) {
                         continue;
                     }
@@ -1989,11 +2368,19 @@ public class GameAction {
                     if (p.conceded()) {
                         mate.concede();
                         losers.add(mate);
-                    } else if (mate.loseConditionMet(p.getOutcome().lossState, null)) {
+                    } else if (mate.loseConditionMet(p.getOutcome().lossState, p.getOutcome().loseConditionSpell)) {
+                        // moxgate 0004: upstream passes null here, and a team taken out by a "you lose the game" effect
+                        // (SpellEffect / OpponentWon name the source card) then NPEs in PlayerOutcome.toString at game over
                         losers.add(mate);
                     }
                 }
             }
+        }
+
+        // moxgate 0004 treachery (907.8): the hidden teams, not the engine's team numbers, decide who has won and lost (settles the rest
+        // of this check itself, as the stock tail below does, and returns true when it has)
+        if (game.getRules().isTreachery() && IdentityRules.settleGameOver(game, reason, losers)) {
+            return;
         }
 
         if (losers != null) {
@@ -2031,6 +2418,13 @@ public class GameAction {
         game.getStack().clearSimultaneousStack();
     }
 
+    /** moxgate (Forge Truth E4): everything {@code list} gained since index {@code from} was put there by {@code rule}. */
+    private void tagStateBased(final CardCollection list, final int from, final String rule) {
+        for (int i = from; i < list.size(); i++) {
+            sbaCauses.putIfAbsent(list.get(i), ZoneChangeCause.of(ZoneChangeCause.Kind.STATE_BASED, rule, null));
+        }
+    }
+
     private boolean handlePlaneswalkerRule(Player p, CardCollection noRegCreats) {
         final List<Card> list = p.getPlaneswalkersInPlay();
         boolean recheck = false;
@@ -2038,6 +2432,7 @@ public class GameAction {
         for (Card c : list) {
             if (c.getCounters(CounterEnumType.LOYALTY) <= 0 && !c.ignorePlaneswalkerZeroLoyaltyRule()) {
                 noRegCreats.add(c);
+                sbaCauses.putIfAbsent(c, ZoneChangeCause.of(ZoneChangeCause.Kind.STATE_BASED, "loyaltyZero", null));
                 recheck = true;
             }
         }
@@ -2086,6 +2481,9 @@ public class GameAction {
             Card toKeep = p.getController().chooseSingleEntityForEffect(cc, new SpellAbility.EmptySa(ApiType.InternalLegendaryRule, new Card(-1, game), p),
                     "You have multiple legendary permanents named \""+name+"\" in play.\n\nChoose the one to stay on battlefield (the rest will be moved to graveyard)", null);
             cc.remove(toKeep);
+            for (final Card gone : cc) {
+                sbaCauses.putIfAbsent(gone, ZoneChangeCause.of(ZoneChangeCause.Kind.STATE_BASED, "legendRule", toKeep));
+            }
             removed.addAll(cc);
         }
 
@@ -2099,6 +2497,9 @@ public class GameAction {
             Card toKeep = p.getController().chooseSingleEntityForEffect(emptyNameAllNonLegendary, new SpellAbility.EmptySa(ApiType.InternalLegendaryRule, new Card(-1, game), p),
                     "You have multiple legendary permanents with non legendary creature names in play.\n\nChoose the one to stay on battlefield (the rest will be moved to graveyard)", null);
             emptyNameAllNonLegendary.remove(toKeep);
+            for (final Card gone : emptyNameAllNonLegendary) {
+                sbaCauses.putIfAbsent(gone, ZoneChangeCause.of(ZoneChangeCause.Kind.STATE_BASED, "legendRule", toKeep));
+            }
             removed.addAll(emptyNameAllNonLegendary);
 
         }
@@ -2151,10 +2552,24 @@ public class GameAction {
             }
 
             Card lkiCopy = ((CardCollection) params.get(AbilityKey.LastStateBattlefield)).get(c);
+            if (lkiCopy == c) {
+                // moxgate: FCollection.get(obj) returns obj ITSELF when the collection lacks it,
+                // which happens whenever the card entered the battlefield after the last
+                // stashGameState(). The live object is moved to the graveyard by sacrificeDestroy
+                // below BEFORE SacrificedOnce runs, so battlefield-scoped characteristics (Ygra,
+                // Eater of All's "other creatures are Food artifacts") have fallen off by match
+                // time and a ValidCard$ Food trigger silently misses its first sacrifice
+                // (br-20260828-camellia-first-food-sac-missed). Take the look-back copy NOW,
+                // while the card is still on the battlefield — the same information the
+                // zone-change trigger path already snapshots at move time.
+                lkiCopy = CardCopyService.getLKICopy(c);
+            }
             c.getController().addSacrificedThisTurn(lkiCopy, source);
             lki.put(c.getController(), lkiCopy);
 
-            Card changed = sacrificeDestroy(c, source, params);
+            Card changed = sacrificeDestroy(c, source, params, ZoneChangeCause.of(
+                    effect ? ZoneChangeCause.Kind.SACRIFICE_EFFECT : ZoneChangeCause.Kind.SACRIFICE, null,
+                    source == null ? null : source.getHostCard()));
             if (changed != null) {
                 result.add(changed);
             }
@@ -2202,7 +2617,8 @@ public class GameAction {
         }
         game.getTriggerHandler().runTrigger(TriggerType.Destroyed, runParams, false);
 
-        final Card sacrificed = sacrificeDestroy(c, sa, params);
+        final Card sacrificed = sacrificeDestroy(c, sa, params, ZoneChangeCause.of(
+                ZoneChangeCause.Kind.DESTROY, null, sa == null ? null : sa.getHostCard()));
         return sacrificed != null;
     }
 
@@ -2210,12 +2626,19 @@ public class GameAction {
      * @return the sacrificed Card in its new location, or {@code null} if the
      * sacrifice wasn't successful.
      */
-    protected final Card sacrificeDestroy(final Card c, SpellAbility cause, Map<AbilityKey, Object> params) {
+    protected final Card sacrificeDestroy(final Card c, SpellAbility cause, Map<AbilityKey, Object> params, ZoneChangeCause why) {
         if (!c.isInPlay()) {
             return null;
         }
 
-        final Card newCard = moveToGraveyard(c, cause, params);
+        // moxgate (Forge Truth E4): the one funnel for "this permanent died", so the move says how.
+        moveCause = why;
+        final Card newCard;
+        try {
+            newCard = moveToGraveyard(c, cause, params);
+        } finally {
+            moveCause = null;
+        }
 
         return newCard;
     }
@@ -2248,7 +2671,50 @@ public class GameAction {
     }
 
     public void reveal(CardCollectionView cards, Player cardOwner) {
-        reveal(cards, cardOwner, true);
+        // moxgate: the owner is skipped only when they can already see every revealed card.
+        // A card revealed from a hidden zone of theirs (top of library) was never shown to them.
+        reveal(cards, cardOwner, ownerCanSeeAll(cards, cardOwner));
+    }
+    private static boolean ownerCanSeeAll(CardCollectionView cards, Player cardOwner) {
+        if (cardOwner == null) {
+            return true;
+        }
+        for (Card c : cards) {
+            if (!c.getView().canBeShownTo(cardOwner.getView())) {
+                return false;
+            }
+        }
+        return true;
+    }
+    /**
+     * moxgate: reveal cards that {@code chooser} just picked while looking at them (a library search, a card
+     * chosen from their own hand). The chooser already knows exactly these cards, so their controller gets
+     * {@code revealChosen} (a log-only note) instead of a reveal; everyone else is told as
+     * {@link #reveal(CardCollectionView, Player)} tells them, owner skipping included. A chooser who is also
+     * the owner and can see every card (they went to hand) gets nothing at all, as before.
+     * {@code chooser} is the SEAT that answered (under Mindslaver the player controlling the searcher), and
+     * {@code chooserController} the controller object that answered: a controlled player whose controller is that
+     * object is routed to the chooser's seat, so it gets nothing of its own (it would only repeat the chooser's frame).
+     */
+    public void revealChosenBy(CardCollectionView cards, Player cardOwner, Player chooser, PlayerController chooserController) {
+        Card firstCard = Iterables.getFirst(cards, null);
+        if (firstCard == null) {
+            return;
+        }
+        final ZoneType zt = game.getZoneOf(firstCard).getZoneType();
+        final boolean skipOwner = ownerCanSeeAll(cards, cardOwner);
+        for (Player p : game.getPlayers()) {
+            if (skipOwner && cardOwner == p) {
+                continue;
+            }
+            if (p == chooser) {
+                p.getController().revealChosen(cards, zt, cardOwner, null, true);
+            } else if (chooserController != null && p.getController() == chooserController) {
+                continue;
+            } else {
+                p.getController().reveal(cards, zt, cardOwner, null, true);
+            }
+        }
     }
     public void reveal(CardCollectionView cards, Player cardOwner, boolean dontRevealToOwner) {
         reveal(cards, cardOwner, dontRevealToOwner, null);
@@ -2358,11 +2824,20 @@ public class GameAction {
         startGame(lastGameOutcome, null);
     }
     public void startGame(GameOutcome lastGameOutcome, Runnable startGameHook) {
-        Player first = determineFirstTurnPlayer(lastGameOutcome);
+        // moxgate 2HG stage 2 (CR 805.3a): a shared-turns game starts with the first head of the starting team, so the
+        // mulligan and opening-hand walks run that team in order and then the next (identity outside a giant)
+        Player first = game.getPhaseHandler().firstOfTeam(determineFirstTurnPlayer(lastGameOutcome));
 
         GameType gameType = game.getRules().getGameType();
         do {
             if (game.isGameOver()) { break; } // conceded during "play or draw"
+
+            // moxgate (0004 part 3): both opening-hand walks loop until they come back to `first`,
+            // which never happens once `first` has left the game (a concede at the starting-player
+            // prompt), so the next player still in the game starts instead.
+            if (first.hasLost()) {
+                first = game.getNextPlayerAfter(first);
+            }
 
             // FControl should determine now if there are any human players.
             // Where there are none, it should bring up speed controls
@@ -2389,6 +2864,9 @@ public class GameAction {
                 new MulliganService(first).perform();
             }
             if (game.isGameOver()) { break; } // conceded during "mulligan" prompt
+            if (first.hasLost()) { // moxgate (0004 part 3): same guard, for a concede at a mulligan
+                first = game.getNextPlayerAfter(first);
+            }
 
             // after the mulligans, which shuffle the hand away and redraw up to the maximum hand size
             for (final Player p1 : game.getPlayers()) {
@@ -2412,6 +2890,8 @@ public class GameAction {
             game.getTriggerHandler().runTrigger(TriggerType.NewGame, AbilityKey.newMap(), true);
             //</THIS CODE WILL WORK WITH PHASE = NULL>
 
+            // moxgate 0004: the pregame is not turn 1 (CR 103.6), so what it recorded as "this turn" is forgotten first
+            forgetPregameTurnBooks();
             game.setStartingPlayer(first);
             game.getPhaseHandler().startFirstTurn(first, startGameHook);
             //after game ends, ensure Auto-Pass canceled for all players so it doesn't apply to next game
@@ -2422,6 +2902,22 @@ public class GameAction {
 
             first = game.getPhaseHandler().getPlayerTurn(); // needed only for restart
         } while (game.getAge() == GameStage.RestartedByKarn);
+    }
+
+    /**
+     * moxgate 0004: opening hands, mulligans and begin-the-game permanents (Gemstone Caverns, Leylines) happen before turn 1,
+     * but their zone changes, counters and draws went into the "this turn" books that only a cleanup step clears. Clear
+     * them before the first turn so "entered this turn" readers (Smuggler's Share, Tunnel Ignus) start from nothing.
+     * A player's cleanup runs twice: the second pass also empties the "last turn" side.
+     */
+    private void forgetPregameTurnBooks() {
+        game.clearLeftBattlefieldThisTurn();
+        game.clearLeftGraveyardThisTurn();
+        game.clearCountersThisTurn();
+        for (final Player p : game.getRegisteredPlayers()) {
+            p.onCleanupPhase();
+            p.onCleanupPhase();
+        }
     }
 
     private Player determineFirstTurnPlayer(final GameOutcome lastGameOutcome) {
@@ -2441,6 +2937,10 @@ public class GameAction {
                     }
                 }
             }
+
+            // moxgate 0004 treachery (907.7): the player who controls a face-up Leader identity goes first (random among several)
+            final Player leader = game.getRules().isTreachery() ? IdentityRules.startingLeader(game) : null;
+            if (leader != null) { return leader; }
         }
         // Power Play - Each player with a Power Play in the CommandZone becomes the Starting Player
         Set<Player> powerPlayers = Sets.newHashSet();
@@ -2489,6 +2989,7 @@ public class GameAction {
 
     private void runPreOpeningHandActions(final Player first) {
         Player takesAction = first;
+        Player acted; // moxgate (0004 part 3)
         do {
             List<Card> ploys = CardLists.filter(takesAction.getCardsIn(ZoneType.Command), input -> input.getName().equals("Emissary's Ploy"));
             CardCollectionView all = CardLists.filterControlledBy(game.getCardsInGame(), takesAction);
@@ -2519,14 +3020,19 @@ public class GameAction {
                     }
                 }
             }
+            acted = takesAction;
             takesAction = game.getNextPlayerAfter(takesAction);
-        } while (takesAction != first);
+            // moxgate (0004 part 3): `first` leaving mid-walk would otherwise loop forever. The
+            // `acted != first` term keeps the walk going when `first` left during its OWN step.
+        } while (takesAction != first
+                && !(first.hasLost() && acted != first && takesAction == game.getNextPlayerAfter(first)));
     }
 
     // Returns the new player to go first
     private Player runOpeningHandActions(final Player first) {
         Player takesAction = first;
         Player newFirst = first;
+        Player acted; // moxgate (0004 part 3)
         do {
             List<SpellAbility> usableFromOpeningHand = Lists.newArrayList();
 
@@ -2564,8 +3070,12 @@ public class GameAction {
                     newFirst = takesAction;
                 }
             }
+            acted = takesAction;
             takesAction = game.getNextPlayerAfter(takesAction);
-        } while (takesAction != first);
+            // moxgate (0004 part 3): `first` leaving mid-walk would otherwise loop forever. The
+            // `acted != first` term keeps the walk going when `first` left during its OWN step.
+        } while (takesAction != first
+                && !(first.hasLost() && acted != first && takesAction == game.getNextPlayerAfter(first)));
         // state effects are checked only when someone gets priority
         return newFirst;
     }
@@ -2726,8 +3236,23 @@ public class GameAction {
                 final boolean addSuffix = !toZoneStr.isEmpty();
                 reveal(milledPlayer, destination, p, false, message, addSuffix);
             }
+            // moxgate (Forge Truth E4): the milled cards ride on the row as data, so no consumer
+            // has to match this sentence back to the library departures it came from.
+            EventFacts millFacts = null;
+            if (!milledPlayer.isEmpty()) {
+                final java.util.List<forge.game.card.CardView> millViews = new java.util.ArrayList<>();
+                final java.util.List<String> millTokens = new java.util.ArrayList<>();
+                for (final Card mc : milledPlayer) {
+                    millViews.add(mc.getView());
+                    millTokens.add(String.valueOf(mc));
+                }
+                final Card first = milledPlayer.get(0);
+                final ZoneType landed = first.getZone() == null ? destination : first.getZone().getZoneType();
+                millFacts = EventFacts.of("mill").player(p.getView()).zoneTo(landed.name())
+                        .cards(millViews).cardTokens(millTokens).amount(milledPlayer.size());
+            }
             game.fireEvent(new GameEventAddLog(GameLogEntryType.ZONE_CHANGE, p + " milled " +
-                    Lang.joinHomogenous(milledPlayer) + toZoneStr + "."));
+                    Lang.joinHomogenous(milledPlayer) + toZoneStr + ".", millFacts));
         }
 
         if (!milled.isEmpty()) {
@@ -2760,7 +3285,7 @@ public class GameAction {
         // Actually deal damage according to replaced damage map
         for (Map.Entry<Card, Map<GameEntity, Integer>> et : damageMap.rowMap().entrySet()) {
             final Card sourceLKI = et.getKey();
-            int sum = 0;
+            int sum = 0; // moxgate patch 0004 (br-20261101-o671dn): saturating, feeds the lifelink gain below
             for (Map.Entry<GameEntity, Integer> e : et.getValue().entrySet()) {
                 if (e.getValue() <= 0) {
                     continue;
@@ -2771,7 +3296,7 @@ public class GameAction {
                 }
 
                 e.setValue(e.getKey().addDamageAfterPrevention(e.getValue(), sourceLKI, cause, isCombat, counterTable));
-                sum += e.getValue();
+                sum = Aggregates.addSaturated(sum, e.getValue());
 
                 sourceLKI.getDamageHistory().registerDamage(e.getValue(), isCombat, sourceLKI, e.getKey(), lkiCache);
             }
