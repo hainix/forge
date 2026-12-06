@@ -172,16 +172,23 @@ public final class CostAimSearch {
             }
             final List<AbilitySub> clones = CharmEffect.chainAbilitiesWithClones(root, new ArrayList<>(modes));
             for (int i = 0; i < clones.size() && i < modePicks.size(); i++) {
-                addPicks(clones.get(i), modePicks.get(i));
+                addPicks(clones.get(i), nextClone(clones, i), modePicks.get(i));
             }
             return true;
         }
     }
 
-    /** {@code mode} and every sub-ability chained under it that targets, in chain order: the slots one mode aims. */
-    private static List<SpellAbility> modeSlots(final SpellAbility mode) {
+    /** The mode clone chained right after {@code clones.get(i)}, null for the last. */
+    private static SpellAbility nextClone(final List<AbilitySub> clones, final int i) {
+        return i + 1 < clones.size() ? clones.get(i + 1) : null;
+    }
+
+    /** {@code mode} and every sub-ability chained under it that targets, in chain order, up to (not including)
+     *  {@code stopAt}, the next mode clone: the slots one mode aims. */
+    private static List<SpellAbility> modeSlots(final SpellAbility mode, final SpellAbility stopAt) {
         final List<SpellAbility> slots = new ArrayList<>();
-        for (SpellAbility cur = mode; cur != null; cur = cur.getSubAbility()) {
+        // moxgate 0101: CharmEffect appends every clone at the TAIL, so a mode's chain runs on into the modes after it
+        for (SpellAbility cur = mode; cur != null && cur != stopAt; cur = cur.getSubAbility()) {
             if (cur.usesTargeting() && cur.getTargets() != null) {
                 slots.add(cur);
             }
@@ -190,8 +197,9 @@ public final class CostAimSearch {
     }
 
     /** Adds each of {@code picksPerSlot} to the matching targeting slot of {@code mode}'s chain ({@link #modeSlots}). */
-    private static void addPicks(final SpellAbility mode, final List<List<GameObject>> picksPerSlot) {
-        final List<SpellAbility> slots = modeSlots(mode);
+    private static void addPicks(final SpellAbility mode, final SpellAbility stopAt,
+                                 final List<List<GameObject>> picksPerSlot) {
+        final List<SpellAbility> slots = modeSlots(mode, stopAt);
         for (int i = 0; i < slots.size() && i < picksPerSlot.size(); i++) {
             for (final GameObject pick : picksPerSlot.get(i)) {
                 slots.get(i).getTargets().add(pick);
@@ -607,9 +615,9 @@ public final class CostAimSearch {
                 if (i == at) {
                     continue;
                 }
-                addPicks(clones.get(i), chosenPicks.get(i < at ? i : i - 1));
+                addPicks(clones.get(i), nextClone(clones, i), chosenPicks.get(i < at ? i : i - 1));
             }
-            final List<SpellAbility> mine = modeSlots(clones.get(at));
+            final List<SpellAbility> mine = modeSlots(clones.get(at), nextClone(clones, at));
             if (mine.isEmpty()) {
                 return c.price();
             }
