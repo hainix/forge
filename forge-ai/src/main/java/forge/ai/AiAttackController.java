@@ -333,7 +333,9 @@ public class AiAttackController {
         final forge.game.phase.PhaseType phase = ai.getGame().getPhaseHandler().getPhase();
         final boolean thisCombat = ai.getGame().getPhaseHandler().isPlayerTurn(ai)
                 && phase.isBefore(forge.game.phase.PhaseType.COMBAT_DECLARE_BLOCKERS);
-        final int threshold = ai.getGame().getRules().getCommanderDamageThreshold();
+        // moxgate 0006: Forge applies the commander-damage loss only under the Commander variant (Brawl/Oathbreaker keep the default 21)
+        final int threshold = ai.getGame().getRules().hasAppliedVariant(forge.game.GameType.Commander)
+                ? ai.getGame().getRules().getCommanderDamageThreshold() : Integer.MAX_VALUE;
         int total = 0;
         for (final Card c : ai.getCreaturesInPlay()) {
             if (!(thisCombat ? CombatUtil.canAttack(c, opp) : ComputerUtilCombat.canAttackNextTurn(c, opp))) {
