@@ -205,8 +205,9 @@ public class CharmEffect extends SpellAbilityEffect {
         return "";
     }
 
-    private static void faceDilemma(final Player chooser, final boolean random) {
+    private static void faceDilemma(final SpellAbility sa, final Player chooser, final boolean random) {
         chooser.incDilemmasFacedThisTurn();
+        sa.setDilemmaFacedBy(chooser);
         final Map<AbilityKey, Object> runParams = AbilityKey.mapFromPlayer(chooser);
         if (random) {
             runParams.put(AbilityKey.Random, true);
@@ -218,6 +219,18 @@ public class CharmEffect extends SpellAbilityEffect {
         chooser.getGame().getTriggerHandler().runTrigger(TriggerType.FacesDilemma, runParams, true);
     }
 
+    /**
+     * moxgate 0101: a reversed or abandoned cast un-chooses its modes (CR 733.1), so it un-faces the dilemma {@link #faceDilemma}
+     * counted, once, and only if one was counted (not for a copy, entwine or a chain built without makeChoices).
+     */
+    public static void unfaceDilemma(final SpellAbility sa) {
+        final Player faced = sa.getDilemmaFacedBy();
+        if (faced != null) {
+            faced.setDilemmasFacedThisTurn(faced.getDilemmasFacedThisTurn() - 1);
+            sa.setDilemmaFacedBy(null);
+        }
+    }
+
     public static boolean makeChoices(SpellAbility sa) {
         // CR 700.2g
         if (sa.isCopied()) {
@@ -226,6 +239,7 @@ public class CharmEffect extends SpellAbilityEffect {
 
         // reset all previous choices
         sa.setSubAbility(null);
+        sa.setDilemmaFacedBy(null);
 
         List<AbilitySub> choices = makePossibleOptions(sa);
 
@@ -266,7 +280,7 @@ public class CharmEffect extends SpellAbilityEffect {
                 List<AbilitySub> randomChosen = Aggregates.random(choices, num);
                 chainAbilities(sa, randomChosen);
                 if (!randomChosen.isEmpty()) {
-                    faceDilemma(activator, true);
+                    faceDilemma(sa, activator, true);
                 }
                 return true;
             }
@@ -288,7 +302,7 @@ public class CharmEffect extends SpellAbilityEffect {
         chainAbilities(sa, chosen);
 
         if (chosen != null && !chosen.isEmpty()) {
-            faceDilemma(chooser, false);
+            faceDilemma(sa, chooser, false);
         }
 
         // trigger without chosen modes are removed from stack
@@ -301,8 +315,15 @@ public class CharmEffect extends SpellAbilityEffect {
     }
 
     public static void chainAbilities(SpellAbility sa, List<AbilitySub> chosen) {
+        chainAbilitiesWithClones(sa, chosen);
+    }
+
+    // Moxgate: chainAbilities, handing back the appended clones (in chain order) so a cost probe can aim each chosen
+    // mode (forge.ai.CostAimSearch). A separate method keeps chainAbilities' own signature binary-compatible.
+    public static List<AbilitySub> chainAbilitiesWithClones(SpellAbility sa, List<AbilitySub> chosen) {
+        final List<AbilitySub> clones = Lists.newArrayList();
         if (chosen == null) {
-            return;
+            return clones;
         }
 
         // Sort Chosen by SA order
@@ -323,7 +344,9 @@ public class CharmEffect extends SpellAbilityEffect {
 
             // add Clone to Tail of sa
             sa.appendSubAbility(clone);
+            clones.add(clone);
         }
+        return clones;
     }
 
 }
