@@ -25,6 +25,7 @@ import forge.card.mana.ManaAtom;
 import forge.card.mana.ManaCostShard;
 import forge.game.Game;
 import forge.game.ability.AbilityKey;
+import forge.game.card.Card;
 import forge.game.cost.CostPayment;
 import forge.game.event.EventValueChangeType;
 import forge.game.event.GameEventManaPool;
@@ -35,6 +36,7 @@ import forge.game.replacement.ReplacementType;
 import forge.game.spellability.AbilityManaPart;
 import forge.game.spellability.SpellAbility;
 import forge.game.staticability.StaticAbilityUnspentMana;
+import forge.game.zone.ZoneType;
 
 import java.util.*;
 
@@ -55,6 +57,36 @@ public class ManaPool extends ManaConversionMatrix implements Iterable<Mana> {
         restoreColorReplacements();
     }
 
+    /**
+     * moxgate 0079 (read by ManaCostBeingPaid's pool tie-break, patch 0013): the colours this player holds or can still
+     * make from here: every floating mana plus whatever the mana abilities of its untapped permanents can produce.
+     */
+    public final byte availableColors() {
+        byte mask = 0;
+        synchronized (this) { // iterable over a live multimap
+            for (final Mana m : this) {
+                mask |= m.getColor();
+            }
+        }
+        for (final Card c : owner.getCardsIn(ZoneType.Battlefield)) {
+            if (c.isTapped()) {
+                continue;
+            }
+            for (final SpellAbility ma : c.getManaAbilities()) {
+                final AbilityManaPart part = ma.getManaPart();
+                if (part == null) {
+                    continue;
+                }
+                for (final byte color : MagicColor.WUBRGC) {
+                    if (part.canProduce(MagicColor.toShortString(color), ma)) {
+                        mask |= color;
+                    }
+                }
+            }
+        }
+        return mask;
+    }
+
     public final int getAmountOfColor(final byte color) {
         Collection<Mana> ofColor = floatingMana.get(color);
         return ofColor == null ? 0 : ofColor.size();
@@ -68,10 +100,27 @@ public class ManaPool extends ManaConversionMatrix implements Iterable<Mana> {
         addMana(Arrays.asList(manaList));
     }
     public final void addMana(final Iterable<Mana> manaList) {
+        addMana(manaList, true); // moxgate 0079 (engine limits 0141): every real add is held to the pool limit
+    }
+    private void addMana(final Iterable<Mana> manaList, final boolean capped) {
         Set<MagicColor.Color> colors = EnumSet.noneOf(MagicColor.Color.class);
+        // moxgate 0079 (engine limits 0141, 2026-11-26): a pool holds at most EngineLimits.MANA_POOL_PER_PLAYER units in total, all colours; a unit past
+        // it is not added (one Mana object may be listed many times: each listing is one unit). The no-event add above and the
+        // conversions below keep what the pool already held, so they are never cut; neither is refundMana (mana the payer had spent
+        // and gets back when a payment is cancelled).
+        int room = capped ? forge.game.EngineLimits.MANA_POOL_PER_PLAYER - floatingMana.size() : Integer.MAX_VALUE;
+        boolean cut = false;
         for (final Mana m : manaList) {
+            if (room <= 0) {
+                cut = true;
+                continue;
+            }
+            room--;
             floatingMana.put(m.getColor(), m);
             colors.add(MagicColor.Color.fromByte(m.getColor()));
+        }
+        if (cut) {
+            forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.MANA_POOL, owner.getGame());
         }
         if (!colors.isEmpty()) {
             owner.updateManaForView();
@@ -96,14 +145,22 @@ public class ManaPool extends ManaConversionMatrix implements Iterable<Mana> {
             return false;
         }
 
-        int safeMana = 0;
-        for (final byte c : StaticAbilityUnspentMana.getManaToKeep(owner)) {
-            safeMana += getAmountOfColor(c);
+        // Moxgate (Forge Truth E1): close the stock "TODO isPersistentMana". This answers "would clearPool(true)
+        // empty something if the current phase ended now?", so it must apply clearPool's own exemptions per
+        // unit of mana: a kept colour, persistent mana outside cleanup, and until-end-of-combat mana before
+        // the end of combat. Retire when upstream implements the TODO.
+        final Collection<Byte> keep = StaticAbilityUnspentMana.getManaToKeep(owner);
+        final boolean cleanup = owner.getGame().getPhaseHandler().is(PhaseType.CLEANUP);
+        final boolean combatEnd = owner.getGame().getPhaseHandler().is(PhaseType.COMBAT_END);
+        for (final Mana mana : floatingMana.values()) {
+            if (keep.contains(mana.getColor())
+                    || (mana.isPersistentMana() && !cleanup)
+                    || (mana.isCombatMana() && !combatEnd)) {
+                continue;
+            }
+            return true;
         }
-
-        // TODO isPersistentMana
-
-        return totalMana() != safeMana; //won't lose floating mana if all mana is of colors that aren't going to be emptied
+        return false;
     }
 
     public final boolean hasBurn() {
@@ -306,7 +363,7 @@ public class ManaPool extends ManaConversionMatrix implements Iterable<Mana> {
     }
 
     public void refundMana(List<Mana> manaSpent) {
-        addMana(manaSpent);
+        addMana(manaSpent, false); // moxgate 0079 (engine limits 0141): mana the payer already held comes back whole
         manaSpent.clear();
     }
 
