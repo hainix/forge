@@ -87,6 +87,24 @@ import static java.lang.Math.max;
  * @version $Id$
  */
 public class AiController {
+
+    // moxgate patch 0001 (hookfacts): the live "Game AI Eval" threads, registered when the eval thread is created and
+    // dropped when it ends, so a host counts, times and watchdogs them without matching a thread NAME. Public so a
+    // host test can stand a fake eval thread in.
+    private static final Set<Thread> EVAL_THREADS = ConcurrentHashMap.newKeySet();
+
+    /** The eval threads that have started and not yet ended (including a timed-out one still unwinding). */
+    public static List<Thread> evalThreads() {
+        return new ArrayList<>(EVAL_THREADS);
+    }
+
+    public static void trackEvalThread(final Thread t) {
+        EVAL_THREADS.add(t);
+    }
+
+    public static void untrackEvalThread(final Thread t) {
+        EVAL_THREADS.remove(t);
+    }
     private final Player player;
     private final Game game;
     private final AiCardMemory memory;
@@ -1014,7 +1032,35 @@ public class AiController {
         return AiPlayDecision.WillPlay;
     }
 
+    // moxgate 0001 (prod r3 2026-11-27, AiPlayCheckDepthTest): how deep "would I play this?" checks may nest on one
+    // thread. A SpellCopy delayed trigger (Doublecast) asks about each instant/sorcery in hand, a ReplaySpell pump
+    // (Recoup) asks about each graveyard card, and a copy spell in the graveyard asks about the hand again: nothing
+    // ended that, so it ran into a StackOverflowError, the whole evaluation was dropped and the AI passed priority on
+    // every decision while those cards sat there. Per-ability reentry flags (ComputerUtil.protectRecursion) cannot see
+    // it, because each level checks a fresh copy of the ability. Legitimate chains are two or three deep.
+    public static final int MAX_PLAY_CHECK_DEPTH = 8;
+    private static final ThreadLocal<int[]> PLAY_CHECK_DEPTH = ThreadLocal.withInitial(() -> new int[1]);
+
+    /** moxgate 0001: how many {@link #canPlaySa} checks are open on this thread right now (0 outside any check). */
+    public static int playCheckDepth() {
+        return PLAY_CHECK_DEPTH.get()[0];
+    }
+
     public AiPlayDecision canPlaySa(SpellAbility sa) {
+        // moxgate 0001: a check nested past the bound answers "no" for that inner play; the outer ones go on.
+        final int[] depth = PLAY_CHECK_DEPTH.get();
+        if (depth[0] >= MAX_PLAY_CHECK_DEPTH) {
+            return AiPlayDecision.CantPlayAi;
+        }
+        depth[0]++;
+        try {
+            return canPlaySaWithinDepth(sa);
+        } finally {
+            depth[0]--;
+        }
+    }
+
+    private AiPlayDecision canPlaySaWithinDepth(SpellAbility sa) {
         if (hasFailedToCast(sa)) {
             return AiPlayDecision.CantPlayAi; // it could not be put on the stack earlier this turn
         }
@@ -1036,6 +1082,10 @@ public class AiController {
 
         if (!sa.canCastTiming(player)) {
             return AiPlayDecision.TimingRestrictions;
+        }
+        // moxgate 0156 (br-20261205-l5sl1g): a spell better in its own main phase (Count$IfCastInOwnMainPhase) waits for it
+        if (OwnMainPhaseBonusTiming.shouldWaitForMainPhase(player, sa)) {
+            return AiPlayDecision.AnotherTime;
         }
 
         final Card card = sa.getHostCard();
@@ -1486,6 +1536,9 @@ public class AiController {
         try {
             // constructed before arming and inside the try: a throwing constructor can no longer leak begin()/arm()
             final AiBlockController block = new AiBlockController(defender, defender != player);
+            if (defender == player) {
+                block.withTeammateBlockers(true); // moxgate 2HG stage 4: plan on a partner AI who has not blocked yet (no effect outside a giant)
+            }
             limit = AITimeoutTracker.arm(AITimeoutTracker.deadlineNanos(id, timeoutNanos), false);
             try {
                 // When player != defender, AI should declare blockers for its benefit.
@@ -1560,10 +1613,25 @@ public class AiController {
         }
     }
 
+    /** moxgate 2HG stage 2: does a LATER head of the attacking team still have creatures to declare (it will be asked after this one)? */
+    private static boolean laterHeadStillDeclares(final Player attacker, final Combat combat) {
+        final java.util.List<Player> heads = combat.getAttackingPlayers();
+        for (int i = heads.indexOf(attacker) + 1; i > 0 && i < heads.size(); i++) {
+            if (!CombatUtil.getPossibleAttackers(heads.get(i)).isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public void declareAttackers(Player attacker, Combat combat) {
         if (attackOverride != null) {
             declareOverriddenAttackers(combat);
             return;
+        }
+        // moxgate 2HG stage 2 (CR 805.10b): a head in a shared-turns combat declares only its own creatures; redo only those
+        if (combat.getAttackingPlayers().size() > 1) {
+            combat.clearAttackersControlledBy(attacker);
         }
         // 12/2/10(sol) the decision making here has moved to getAttackers()
         final AiAttackController aiAtk = new AiAttackController(attacker);
@@ -1592,7 +1660,8 @@ public class AiController {
         removeUnpayableAttackers(attacker, combat);
 
         // if invalid: just try an attack declaration that we know to be legal
-        if (!CombatUtil.validateAttackers(combat)) {
+        // (moxgate 2HG stage 2: the team's declaration is validated as a whole, so only the LAST head to declare can judge it)
+        if (!laterHeadStillDeclares(attacker, combat) && !CombatUtil.validateAttackers(combat)) {
             // only this player's attackers are replaced, so a teammate's part of a team attack stays (CR 805.10b)
             for (final Card own : CardLists.filterControlledBy(combat.getAttackers(), attacker)) {
                 combat.removeFromCombat(own);
@@ -2027,7 +2096,12 @@ public class AiController {
                 return true;
             }
             final Card h = spellAbility.getHostCard();
-            return h != null && ((ComputerUtilCard.isCardRemAIDeck(h) && !flatMc) || ComboAssembly.deadOnArrival(player, spellAbility)
+            // Moxgate (br-20261107-ai-never-cast-commander-grenzo): casting the AI's OWN commander from the command zone
+            // is never dropped for AI:RemoveDeck:All, or a flagged commander (Grenzo, Dungeon Warden) sits there all game.
+            // Only the cast is lifted: the commander's abilities, and every other flagged card, keep the rule.
+            final boolean ownCommanderCast = h != null && spellAbility.isSpell() && h.isCommander()
+                    && player.equals(h.getOwner()) && h.isInZone(ZoneType.Command);
+            return h != null && ((ComputerUtilCard.isCardRemAIDeck(h) && !flatMc && !ownCommanderCast) || ComboAssembly.deadOnArrival(player, spellAbility)
                     || (flatMc && LoopRunner.held(player, spellAbility))
                     || (flatMc && SurpriseEntry.isEntryAbility(spellAbility) && !SurpriseEntry.offered(player, spellAbility))
                     || (flatMc && FlatMonteCarloPicker.needlessTrick(player, spellAbility))
@@ -2922,13 +2996,30 @@ public class AiController {
                 AITimeoutTracker.disarm(evalLimit); // matters as soon as this runs on a pooled thread
             }
         });
-        Thread t = new Thread(future, "Game AI Eval");
+        Thread t = new Thread(() -> {
+            try {
+                future.run();
+            } finally {
+                untrackEvalThread(Thread.currentThread());
+            }
+        }, "Game AI Eval");
+        trackEvalThread(t); // moxgate patch 0001 (hookfacts): before start(), so a watcher never misses a running eval
+        // moxgate patch 0001 item 2 (daemon thread) is now upstream's own fix too (2026-09-23 rebase) —
+        // an orphaned CPU-bound eval must not block JVM shutdown. Nothing left for the patch to add here.
         t.setDaemon(true);
         t.start();
+        // moxgate patch 0001 (br-20261103-runaway-guard-slow-unwind): an InterruptedException from get() is an
+        // interrupt of THIS (the calling, game) thread, which means its session is dead (dispose, RunawayGuard,
+        // WorkerWatchdog); a failed or timed-out EVAL is a different thing and still falls back to "no spell".
+        // Upstream treated both alike and returned null with the flag cleared, so the AI marched on choosing
+        // spells and every patch-0004 chokepoint read a clean flag (prod s233: the guard fired at 180 s and the
+        // game ended ~9 min later). The cleanup below still runs; the kill is thrown after it.
+        boolean workerInterrupted = false;
         try {
             // wait only for what is left of the shared deadline (not a fresh full timeout per call)
             return future.get(Math.max(0, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
         } catch (InterruptedException | ExecutionException | TimeoutException e) {
+            workerInterrupted = e instanceof InterruptedException;
             e.printStackTrace();
             if (e instanceof TimeoutException) {
                 // log where the eval thread currently is - each timeout doubles as a
@@ -2944,22 +3035,39 @@ public class AiController {
             // Thread.stop() mid-evaluation can leave partially mutated shared state behind
             future.cancel(true);
             try {
-                // join returns as soon as the eval thread exits, so the common case costs nothing. The full 2 s only matters
-                // for a thread inside code without check() (mana payment, threat prediction, simulation): giving up earlier
-                // just starts the stop() fallback sooner, and on Java 20+/Android stop() throws, so the thread would keep
-                // running next to the game thread
-                t.join(2000); // 2 seconds wait
+                // moxgate patch 0001: NEVER Thread.stop(). Its async ThreadDeath can fire mid-mutation
+                // and corrupt the live Game (the 2026-06-18 CME), and on the Java 17 we deploy it still
+                // actually executes rather than throwing (upstream's #8302 fallback below assumed a JDK
+                // where stop() is already inert). Join BOUNDED at 15s instead — ample for any sane
+                // unwind. A thread still alive after it stays interrupt-flagged, so the engine kill
+                // chokepoints (patch 0004's InterruptedGameLoopError) finish it the moment it next
+                // touches game state; a thread that survives the join is, by construction, not
+                // touching it, so leaving it running cannot corrupt the Game it once raced.
+                //
+                // (2026-09-23 rebase) upstream only bumped its own join from 500ms to 2000ms here and
+                // still falls back to an unconditional t.stop() after it (unchanged upstream, and NOT
+                // adopted by this rebase) — this patch's join stays at 15s and there is still no
+                // t.stop() fallback left below; that removal already applied cleanly (see the merged
+                // code after this catch).
+                t.join(15_000L);
+                if (t.isAlive()) {
+                    StringBuilder sb = new StringBuilder(
+                            "AiController: eval thread STUCK 15s past cancel (CPU-bound loop crossing no chokepoint). Stuck at:");
+                    for (StackTraceElement f : t.getStackTrace()) {
+                        sb.append("\n\tat ").append(f);
+                    }
+                    System.err.println(sb);
+                }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
+                workerInterrupted = true; // moxgate patch 0001: an interrupt during the bounded join is the worker's too
             }
-            if (t.isAlive()) {
-                // last resort, see #8302: the eval thread may be stuck inside a single
-                // evaluation or an infinite loop and never reach the cooperative exit
-                try {
-                    t.stop();
-                } catch (UnsupportedOperationException | NoSuchMethodError ex) {
-                    // Stop support: dropped by Android and Java 20 / 26 removed it completely - so sadly thread will keep running
-                }
+            if (workerInterrupted) {
+                // The eval is cancelled and joined (or abandoned flagged); now the worker dies with the engine
+                // kill instead of falling back to "no spell". Flag restored: a catch(Throwable) that eats the
+                // Error still leaves the next chokepoint a set flag.
+                Thread.currentThread().interrupt();
+                throw new forge.game.InterruptedGameLoopError();
             }
             // TODO mark some as skipped to increase chance to find something playable next priority
             return Collections.emptyList();
@@ -3098,6 +3206,13 @@ public class AiController {
     }
 
     public int chooseNumber(SpellAbility sa, String title, int min, int max) {
+        // moxgate: whatever the AILogic computes is a number the card offers, so it is clamped into [min, max] (an empty
+        // range, max < min, answers min). Several logics below derive a random bound from life totals and a card's Max.
+        final int chosen = chooseNumberUnclamped(sa, title, min, max);
+        return max < min ? min : Math.max(min, Math.min(max, chosen));
+    }
+
+    private int chooseNumberUnclamped(SpellAbility sa, String title, int min, int max) {
         final Card source = sa.getHostCard();
         final String logic = sa.getParamOrDefault("AILogic", "Max");
         if ("GainLife".equals(logic)) {
@@ -3111,7 +3226,7 @@ public class AiController {
         } else if ("Min".equals(logic)) {
             return min;
         } else if ("DigACard".equals(logic)) {
-            int random = MyRandom.getRandom().nextInt(Math.min(4, max)) + 1;
+            int random = MyRandom.nextIntBelow(Math.min(4, max)) + 1;
             if (player.getLife() < random + 5) {
                 return min;
             } else {
@@ -3135,7 +3250,7 @@ public class AiController {
                     + MyRandom.getRandom().nextInt(3);
             return Math.max(remaining, min) / 2;
         } else if ("LowestLoseLife".equals(logic)) {
-            return MyRandom.getRandom().nextInt(Math.min(player.getLife() / 3, player.getWeakestOpponent().getLife())) + 1;
+            return MyRandom.nextIntBelow(Math.min(player.getLife() / 3, player.getWeakestOpponent().getLife())) + 1;
         } else if ("HighestLoseLife".equals(logic)) {
             // nobody to outbid
             if (AbilityUtils.getDefinedPlayers(source, sa.getParam("Defined"), sa).size() < 2) {
@@ -3155,7 +3270,7 @@ public class AiController {
                 return min;
             }
 
-            return MyRandom.getRandom().nextInt(Math.max(player.getLife() - 5, 1));
+            return MyRandom.nextIntBelow(Math.max(player.getLife() - 5, 1));
         } else if ("SweepCreatures".equals(logic)) {
             int minAllowedChoice = AbilityUtils.calculateAmount(source, sa.getParam("Min"), sa);
             int choiceLimit = AbilityUtils.calculateAmount(source, sa.getParam("Max"), sa);
@@ -3165,7 +3280,7 @@ public class AiController {
             }
             return Math.min(choiceLimit, Math.max(minAllowedChoice, maxCreatures));
         } else if ("Random".equals(logic)) {
-            return MyRandom.getRandom().nextInt((max - min) + 1) + min;
+            return MyRandom.nextIntBetween(min, max);
         }
         return max;
     }
