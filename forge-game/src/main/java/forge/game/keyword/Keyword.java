@@ -200,9 +200,12 @@ public enum Keyword {
     TYPECYCLING("TypeCycling", KeywordWithCostAndType.class, false, "%s, Discard this card: Search your library for %s, reveal it, put it into your hand, then shuffle."),
     UMBRA_ARMOR("Umbra armor", SimpleKeyword.class, true, "If enchanted permanent would be destroyed, instead remove all damage marked on it and destroy this Aura."),
     UNDAUNTED("Undaunted", SimpleKeyword.class, false, "This spell costs {1} less to cast for each opponent."),
+    // moxgate 0155: Treachery (CR 702.TR01-02)
+    UNDERCOVER("Undercover", SimpleKeyword.class, false, "You can't unveil this identity unless another identity that isn't a Leader has been revealed or a player other than you attacked a Leader player this game."),
     UNDYING("Undying", SimpleKeyword.class, false, "When this creature dies, if it had no +1/+1 counters on it, return it to the battlefield under its owner's control with a +1/+1 counter on it."),
     UNEARTH("Unearth", KeywordWithCost.class, false, "%s: Return this card from your graveyard to the battlefield. It gains haste. Exile it at the beginning of the next end step or if it would leave the battlefield. Unearth only as a sorcery."),
     UNLEASH("Unleash", SimpleKeyword.class, false, "You may have this creature enter with a +1/+1 counter on it. It can't block as long as it has a +1/+1 counter on it."),
+    UNVEIL("Unveil", KeywordWithCost.class, false, "Start the game with this identity face down in the command zone. Turn it face up any time for its unveil cost."),
     VANISHING("Vanishing", Vanishing.class, false, "This permanent enters with {%d:time counter} on it. At the beginning of your upkeep, remove a time counter from it. When the last is removed, sacrifice it."),
     VIGILANCE("Vigilance", SimpleKeyword.class, true, "Attacking doesn't cause this creature to tap."),
     WARD("Ward", Ward.class, false, "Whenever this permanent becomes the target of a spell or ability an opponent controls, counter it unless that player %s."),

@@ -215,6 +215,7 @@ public enum SpellApiToAi {
             .put(ApiType.InternalLegendaryRule, LegendaryRuleAi.class)
             .put(ApiType.InternalIgnoreEffect, CannotPlayAi.class)
             .put(ApiType.InternalRadiation, AlwaysPlayAi.class)
+            .put(ApiType.IdentityAction, IdentityActionAi.class) // moxgate 0155: Treachery identity effects (data line)
             .build());
 
     public SpellAbilityAi get(final SpellAbility sa) {

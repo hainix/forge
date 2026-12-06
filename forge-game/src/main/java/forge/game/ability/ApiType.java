@@ -110,6 +110,7 @@ public enum ApiType {
     GameDrawn (GameDrawEffect.class),
     GenericChoice (ChooseGenericEffect.class),
     Goad (GoadEffect.class),
+    IdentityAction (IdentityActionEffect.class), // moxgate 0155: Treachery identity effects
     Haunt (HauntEffect.class),
     HealDamage (HealDamageEffect.class),
     Heist (HeistEffect.class),

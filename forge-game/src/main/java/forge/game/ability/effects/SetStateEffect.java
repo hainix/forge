@@ -169,6 +169,8 @@ public class SetStateEffect extends SpellAbilityEffect {
             boolean hasTransformed;
             if (sa.isTurnFaceUp()) {
                 hasTransformed = gameCard.turnFaceUp(sa);
+            } else if (game.getRules().isTreachery() && sa.isKeyword(Keyword.UNVEIL) && "TurnFaceUp".equals(mode)) { // moxgate 0155 (702.TR01e): the unveiled trigger reads the X paid
+                hasTransformed = gameCard.turnFaceUp(forge.game.IdentityRules.unveilCause(sa));
             } else if ("Specialize".equals(mode)) {
                 hasTransformed = gameCard.changeCardState(mode, host.getChosenColor(), sa);
                 host.setChosenColors(null);
@@ -192,6 +194,8 @@ public class SetStateEffect extends SpellAbilityEffect {
                 } else if (sa.isCloakUp()) {
                     String sb = p + " has uncloaked " + gameCard.getDisplayName();
                     game.fireEvent(new GameEventAddLog(GameLogEntryType.STACK_RESOLVE, sb));
+                } else if (game.getRules().isTreachery() && sa.isKeyword(Keyword.UNVEIL)) {
+                    forge.game.IdentityRules.logUnveiled(p, gameCard);   // moxgate 0155: the host words this row from its facts
                 } else if (sa.isKeyword(Keyword.DOUBLE_AGENDA)) {
                     String sb = p + " has revealed " + gameCard.getDisplayName() + " with the chosen names: " + gameCard.getNamedCards();
                     game.fireEvent(new GameEventAddLog(GameLogEntryType.STACK_RESOLVE, sb));

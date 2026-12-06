@@ -2688,6 +2688,9 @@ public class CardFactoryUtil {
             sa.setAlternativeCost(AlternativeCost.Bestow);
             sa.setIntrinsic(intrinsic);
             inst.addSpellAbility(sa);
+        } else if (keyword.startsWith("Unveil")) {
+            // moxgate 0155: Treachery Unveil (702.TR01c), built by IdentityRules; only an identity card has the keyword
+            forge.game.IdentityRules.addUnveil(card, inst, keyword, intrinsic);
         } else if (keyword.startsWith("Blitz")) {
             final String[] k = keyword.split(":");
             final Cost blitzCost = new Cost(k[1], false);
