@@ -22,6 +22,16 @@ import forge.game.spellability.SpellAbility;
 
 public class ReplaceCounterEffect extends SpellAbilityEffect {
 
+    // moxgate patch 0040: the Guava multiset backing GameEntity.counters rejects a negative count by
+    // throwing, which kills the game worker mid-resolution rather than failing the one ability
+    // (br-20260918-l2e8ds). The overflow that produced the negative is fixed upstream in
+    // AbilityUtils.doXMath's saturating operators; this is the store boundary holding the invariant
+    // that a counter replacement can never ask for fewer than zero counters. Clamping to 0 is the
+    // rules-correct reading too: "put N counters" with N below zero puts none.
+    private static int atLeastZero(final int amount) {
+        return Math.max(0, amount);
+    }
+
     @Override
     public void resolve(SpellAbility sa) {
         final Card card = sa.getHostCard();
@@ -56,7 +66,7 @@ public class ReplaceCounterEffect extends SpellAbilityEffect {
                 Optional<Player> p = Optional.ofNullable(chooser.getController().chooseSingleEntityForEffect(new PlayerCollection(e.getValue()), sa, "Choose Player for " + e.getKey().getName(), null));
 
                 sa.setReplacingObject(AbilityKey.CounterNum, counterTable.get(p).count(e.getKey()));
-                counterTable.get(p).setCount(e.getKey(), AbilityUtils.calculateAmount(card, sa.getParam("Amount"), sa));
+                counterTable.get(p).setCount(e.getKey(), atLeastZero(AbilityUtils.calculateAmount(card, sa.getParam("Amount"), sa)));
             }
         } else {
             for (Map.Entry<Optional<Player>, Multiset<CounterType>> e : counterTable.entrySet()) {
@@ -68,12 +78,12 @@ public class ReplaceCounterEffect extends SpellAbilityEffect {
                     CounterType ct = CounterType.getType(sa.getParam("ValidCounterType"));
                     if (e.getValue().contains(ct)) {
                         sa.setReplacingObject(AbilityKey.CounterNum, e.getValue().count(ct));
-                        e.getValue().setCount(ct, AbilityUtils.calculateAmount(card, sa.getParam("Amount"), sa));
+                        e.getValue().setCount(ct, atLeastZero(AbilityUtils.calculateAmount(card, sa.getParam("Amount"), sa)));
                     }
                 } else {
                     for (Multiset.Entry<CounterType> ec : Lists.newArrayList(e.getValue().entrySet())) {
                         sa.setReplacingObject(AbilityKey.CounterNum, ec.getCount());
-                        e.getValue().setCount(ec.getElement(), AbilityUtils.calculateAmount(card, sa.getParam("Amount"), sa));
+                        e.getValue().setCount(ec.getElement(), atLeastZero(AbilityUtils.calculateAmount(card, sa.getParam("Amount"), sa)));
                     }
                 }
             }

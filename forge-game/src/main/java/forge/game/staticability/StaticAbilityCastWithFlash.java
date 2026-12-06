@@ -1,10 +1,12 @@
 package forge.game.staticability;
 
+import forge.card.CardStateName;
 import forge.game.Game;
 import forge.game.card.Card;
 import forge.game.card.CardCollection;
 import forge.game.player.Player;
 import forge.game.spellability.SpellAbility;
+import forge.game.zone.Zone;
 import forge.game.zone.ZoneType;
 
 public class StaticAbilityCastWithFlash {
@@ -43,8 +45,31 @@ public class StaticAbilityCastWithFlash {
         return false;
     }
 
+    /**
+     * moxgate 0040 (PART 5): the card asked about here IS the spell being timed, so a prepared spell resting in exile is its
+     * own subject, not "another card" that Card.isValid's prepared-spell guard hides. The cast context the guard looks for is
+     * lent for the match and put back.
+     */
+    private static boolean validCardMatches(final StaticAbility stAb, final SpellAbility sa, final Card card) {
+        final boolean hidden = card.getCurrentStateName() == CardStateName.PreparedSpell && card.isInZone(ZoneType.Exile)
+                && !(card.getCastSA() != null && card.getCastFrom() != null);
+        if (!hidden) {
+            return stAb.matchesValidParam("ValidCard", card);
+        }
+        final SpellAbility priorSA = card.getCastSA();
+        final Zone priorFrom = card.getCastFrom();
+        card.setCastSA(sa);
+        card.setCastFrom(card.getZone());
+        try {
+            return stAb.matchesValidParam("ValidCard", card);
+        } finally {
+            card.setCastSA(priorSA);
+            card.setCastFrom(priorFrom);
+        }
+    }
+
     private static boolean commonParts(final StaticAbility stAb, final SpellAbility sa, final Card card, final Player activator, final boolean skipValidSA) {
-        if (!stAb.matchesValidParam("ValidCard", card)) {
+        if (!validCardMatches(stAb, sa, card)) {
             return false;
         }
 

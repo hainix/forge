@@ -576,6 +576,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         return setState(state, updateView, false);
     }
     public boolean setState(final CardStateName state, boolean updateView, boolean forceUpdate) {
+        // moxgate 0040 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(getZone() == null ? null : getGame()); // a card not yet in a zone (an LKI copy being built) is no game state
+        epoch_.enter();
+        try {
         // faceDown has higher priority over clone states
         // while text change states doesn't apply while the card is faceDown
         if (state != CardStateName.FaceDown && state != CardStateName.EmptyRoom) {
@@ -630,6 +634,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
             }
         }
         return true;
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public Set<CardStateName> getStates() {
@@ -849,6 +857,9 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
                 }
             }
         }
+        if (retResult && game.getRules().isTreachery()) { // moxgate 0040: any turn face down ends a copy an identity wore (Wearer of Masks)
+            forge.game.IdentityActions.turnedFaceDown(this);
+        }
         if (retResult && hasMergedCard()) {
             removeMutatedStates();
             rebuildMutatedStates(null);
@@ -908,6 +919,12 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         }
 
         if (!retResult) return false;
+
+        // moxgate 0040: a non-Leader identity turning face up (unveiled or revealed by leaving) counts for Undercover (702.TR02a);
+        // Treachery games only, so every other game is stock by construction
+        if (game.getRules().isTreachery()) {
+            forge.game.IdentityRules.onTurnedFaceUp(this);
+        }
 
         final TriggerHandler triggerHandler = game.getTriggerHandler();
         if (hasMergedCard()) {
@@ -1233,7 +1250,14 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         return !rememberedObjects.isEmpty();
     }
     public final int getRememberedCount() {
-        return rememberedObjects.size();
+        // moxgate 0141: an entry that stands for many units (a counter removal past the per-unit limit) counts as all of them
+        long n = rememberedObjects.size();
+        for (final Object o : rememberedObjects) {
+            if (o instanceof forge.game.EngineLimits.RememberedUnits u) {
+                n += u.count() - 1L;
+            }
+        }
+        return n > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) n;
     }
     public final Object getFirstRemembered() {
         return Iterables.getFirst(rememberedObjects, null);
@@ -1675,6 +1699,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     public final CardCollectionView getMustBlockCards() {
         return CardCollection.getView(Iterables.concat(mustBlockCards.values()));
     }
+    /** moxgate patch 0040: the must-block sets keyed by the timestamp that imposed them (read-only, live). */
+    public final Map<Long, CardCollection> getMustBlockCardsByTimestamp() {
+        return Collections.unmodifiableMap(mustBlockCards);
+    }
     public final void addMustBlockCard(long ts, final Card c) {
         mustBlockCards.put(ts, new CardCollection(c));
         view.updateMustBlockCards(this);
@@ -1773,7 +1801,13 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
             }
         }
 
-        final int newValue = addAmount + oldValue;
+        // Saturate instead of overflowing (moxgate patch: counter-overflow clamp). Stacked
+        // doublers can push a legal board past Integer.MAX_VALUE in a handful of activations
+        // (a reporter's five compounding "twice that many" replacements hit 115M counters and
+        // then wrapped negative, and the Guava multiset behind setCounters throws on a
+        // negative count, killing the game thread mid-resolution). addAmount and oldValue are
+        // both non-negative here, so only the upper bound can wrap.
+        final int newValue = (int) Math.min(Integer.MAX_VALUE, (long) addAmount + oldValue);
         if (fireEvents) {
             getGame().updateLastStateForCard(this);
 
@@ -1805,7 +1839,41 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
             if (params != null) {
                 runParams.putAll(params);
             }
-            for (int i = 0; i < addAmount; i++) {
+            // moxgate patch 0040 (follow-up, br-20260830-counter-overflow-crash STALL): cooperative
+            // kill chokepoint. This loop fires one CounterAdded trigger PER INDIVIDUAL COUNTER, so
+            // its iteration count is addAmount itself -- proportional to the counter VALUE (now
+            // saturated at Integer.MAX_VALUE by the clamp above), not to the number of permanents
+            // or replacement layers on the board. Patch 0043's chokepoint in
+            // GameEntityCounterTable.replaceCounterEffect's per-entity loop is proportional only to
+            // the small number of distinct entities/counter types in play and sits OUTSIDE this
+            // method entirely, so it does not help here -- confirmed by re-running
+            // CounterOverflowClampTest with 0043 alone installed: it still timed out at ~116s with
+            // the stuck thread's frames pinned to exactly this loop (TriggerHandler.runTrigger ->
+            // Card.addCounterInternal:1802 -> GameEntityCounterTable.replaceCounterEffect).
+            //
+            // Cost reasoning (the normal path MUST NOT regress): addAmount is 1-3 on essentially
+            // every real activation, and the check below fires unconditionally on i == 0, so the
+            // common case pays exactly one Thread.currentThread().isInterrupted() call -- the same
+            // nanosecond-cheap cost patch 0004's chokepoints already pay unconditionally on every
+            // single call elsewhere in this engine (CardLists.filter, GameAction.checkStateEffects).
+            // A naive per-ITERATION check would instead tax a value that is already cheap while
+            // buying nothing (a run of 1-3 iterations is never the stall). For addAmount beyond the
+            // mask, the check recurs only every 4096th iteration (a power-of-two mask test, cheaper
+            // than a modulo): a saturated ~2.1-billion-counter run pays roughly 524,000 checks, not
+            // 2.1 billion, while still noticing an interrupt within at most 4095 trigger dispatches.
+            final int interruptCheckMask = 0xFFF; // 4095 -> check at i=0, 4096, 8192, ...
+            // moxgate 0040 (engine limits 0141): at most EngineLimits.COUNTER_TRIGGERS_PER_EVENT per-counter triggers per event (the counters
+            // themselves are all added above): a doubler chain makes billions, the dispatch work must not follow it
+            final int triggerCount = forge.game.EngineLimits.counterTriggers(addAmount);
+            if (triggerCount < addAmount) {
+                forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.COUNTER_TRIGGERS, getGame());
+            }
+            for (int i = 0; i < triggerCount; i++) {
+                if ((i & interruptCheckMask) == 0) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw new forge.game.InterruptedGameLoopError();
+                    }
+                }
                 runParams.put(AbilityKey.CounterAmount, oldValue + i + 1);
                 getGame().getTriggerHandler().runTrigger(
                         TriggerType.CounterAdded, AbilityKey.newMap(runParams), false);
@@ -1933,7 +2001,12 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         final Map<AbilityKey, Object> runParams = AbilityKey.mapFromCard(this);
         runParams.put(AbilityKey.CounterType, counterName);
         runParams.put(AbilityKey.Player, remover);
-        for (int i = 0; i < delta && curCounters != 0; i++) {
+        // moxgate 0040 (engine limits 0141): at most EngineLimits.COUNTER_TRIGGERS_PER_EVENT per-counter triggers per event
+        final int removedTriggers = forge.game.EngineLimits.counterTriggers(delta);
+        if (removedTriggers < delta) {
+            forge.game.EngineLimits.note(forge.game.EngineLimits.Kind.COUNTER_TRIGGERS, getGame());
+        }
+        for (int i = 0; i < removedTriggers && curCounters != 0; i++) {
             runParams.put(AbilityKey.NewCounterAmount, --curCounters);
             getGame().getTriggerHandler().runTrigger(TriggerType.CounterRemoved, AbilityKey.newMap(runParams), false);
         }
@@ -3460,7 +3533,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
             if (sa.isLandAbility()) {
                 continue;
             }
-            if (sa.isBasicSpell() && sa.getPayCosts().isOnlyManaCost()) {
+            // moxgate: basicSpell defaults to true on EVERY SpellAbility, activated abilities included, so
+            // an activated ability payable with mana alone (Fleshformer's {W}{U}{B}{R}{G} pump) was skipped
+            // here and the creature counted as having no abilities. Only the card's own spell is exempt.
+            if (sa.isSpell() && sa.isBasicSpell() && sa.getPayCosts().isOnlyManaCost()) {
                 continue;
             }
             return false;
@@ -3726,6 +3802,24 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         return owner;
     }
 
+    /**
+     * moxgate patch 0040: the base controller layer as SET (null when never set), which {@link #getController} folds
+     * the temp table and the owner into; with {@link #getBaseControllerTimestamp} it is what a snapshot needs.
+     */
+    public final Player getBaseController() {
+        return controller;
+    }
+
+    /** moxgate patch 0040: the timestamp the base controller was set at. */
+    public final long getBaseControllerTimestamp() {
+        return controllerTimestamp;
+    }
+
+    /** moxgate patch 0040: the raw timestamp-keyed temporary controllers (read-only, live), not just the resolved one. */
+    public final NavigableMap<Long, Player> getTempControllers() {
+        return Collections.unmodifiableNavigableMap(tempControllers);
+    }
+
     public final void setController(final Player player, final long tstamp) {
         tempControllers.clear();
         controller = player;
@@ -3775,6 +3869,17 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     public final void addMayLookFaceDownExile(final Player p) {
         mayLookFaceDownExile.add(p);
         updateMayLook();
+    }
+
+    /** moxgate 0040: read-only views of the three look grants, for the host's snapshot (a face-down Treachery identity's owner look). */
+    public final Map<Long, PlayerCollection> getMayLookAtGrants() {
+        return java.util.Collections.unmodifiableMap(mayLook);
+    }
+    public final PlayerCollection getMayLookFaceDownExileGrants() {
+        return mayLookFaceDownExile;
+    }
+    public final PlayerCollection getMayLookTempGrants() {
+        return mayLookTemp;
     }
 
     public final void addMayLookAt(final long timestamp, final Iterable<Player> list) {
@@ -4144,6 +4249,15 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         }
     }
 
+    /**
+     * moxgate patch 0040: the raw (timestamp, staticId) -> change rows of one Layer 4 bucket (read-only, live):
+     * {@code cda} picks the characteristic-defining bucket. The public {@link #getChangedCardTypes} flattens both
+     * and loses exactly the identity layer order depends on.
+     */
+    public final Table<Long, Long, ICardChangedType> getChangedCardTypesTable(final boolean cda) {
+        return com.google.common.collect.Tables.unmodifiableTable(cda ? changedCardTypesCharacterDefining : changedCardTypes);
+    }
+
     public final boolean removeChangedCardTypes(final long timestamp, final long staticId) {
         return removeChangedCardTypes(timestamp, staticId, true);
     }
@@ -4454,13 +4568,32 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         return getUnswitchedPowerBreakdown().getTotal();
     }
 
+    // moxgate patch 0040 (PART 3, br-20260916-devilish-valet-power-overflow-zero): the chokepoint
+    // every P/T summation below saturates through instead of wrapping. A repeated NumAtt$ Double
+    // pump (PumpEffect.java reads a = tgtC.getNetPower(), then addPTBoost(a, ...)) doubles power
+    // each time a creature enters; a plain int sum of enough doublings passes Integer.MAX_VALUE,
+    // wraps negative, and a SECOND wrap from there can land on exactly 0 -- the reported "power
+    // became 0" after a Krenko, Mob Boss token flood drove ~50 Devilish Valet doublings in a turn.
+    // Accumulate in long, then clamp to the int range: both bounds, since P/T boosts and counter
+    // bonuses can legitimately run negative (stacked -X/-X effects), not just positive.
+    private static int saturateToInt(final long total) {
+        if (total > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (total < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) total;
+    }
+
     public final int getPowerBonusFromCounters() {
         if (!hasCounters()) {
             return 0;
         }
-        return getCounters(CounterEnumType.P1P1) + getCounters(CounterEnumType.P1P2) + getCounters(CounterEnumType.P1P0)
-                - getCounters(CounterEnumType.M1M1) + 2 * getCounters(CounterEnumType.P2P2) - 2 * getCounters(CounterEnumType.M2M1)
-                - 2 * getCounters(CounterEnumType.M2M2) - getCounters(CounterEnumType.M1M0) + 2 * getCounters(CounterEnumType.P2P0);
+        final long total = (long) getCounters(CounterEnumType.P1P1) + getCounters(CounterEnumType.P1P2) + getCounters(CounterEnumType.P1P0)
+                - getCounters(CounterEnumType.M1M1) + 2L * getCounters(CounterEnumType.P2P2) - 2L * getCounters(CounterEnumType.M2M1)
+                - 2L * getCounters(CounterEnumType.M2M2) - getCounters(CounterEnumType.M1M0) + 2L * getCounters(CounterEnumType.P2P0);
+        return saturateToInt(total);
     }
 
     public final StatBreakdown getNetPowerBreakdown() {
@@ -4501,7 +4634,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
             this.bonusFromCounters = bonusFromCounters;
         }
         public int getTotal() {
-            return currentValue + tempBoost + bonusFromCounters;
+            // moxgate patch 0040 (PART 3): see saturateToInt's doc above -- currentValue and
+            // tempBoost can each independently sit near Integer.MAX_VALUE/MIN_VALUE, so even a
+            // plain int sum of three already-in-range terms can overflow here.
+            return saturateToInt((long) currentValue + tempBoost + bonusFromCounters);
         }
         @Override
         public String toString() {
@@ -4524,10 +4660,11 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         if (!hasCounters()) {
             return 0;
         }
-        return getCounters(CounterEnumType.P1P1) + 2 * getCounters(CounterEnumType.P1P2) - getCounters(CounterEnumType.M1M1)
-                + getCounters(CounterEnumType.P0P1) - 2 * getCounters(CounterEnumType.M0M2) + 2 * getCounters(CounterEnumType.P2P2)
-                - getCounters(CounterEnumType.M0M1) - getCounters(CounterEnumType.M2M1) - 2 * getCounters(CounterEnumType.M2M2)
-                + 2 * getCounters(CounterEnumType.P0P2);
+        final long total = (long) getCounters(CounterEnumType.P1P1) + 2L * getCounters(CounterEnumType.P1P2) - getCounters(CounterEnumType.M1M1)
+                + getCounters(CounterEnumType.P0P1) - 2L * getCounters(CounterEnumType.M0M2) + 2L * getCounters(CounterEnumType.P2P2)
+                - getCounters(CounterEnumType.M0M1) - getCounters(CounterEnumType.M2M1) - 2L * getCounters(CounterEnumType.M2M2)
+                + 2L * getCounters(CounterEnumType.P0P2);
+        return saturateToInt(total);
     }
 
     public final StatBreakdown getNetToughnessBreakdown() {
@@ -4568,11 +4705,22 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         return getNetPowerBreakdown().getTotal() * multiple;
     }
 
+    // moxgate patch 0040 (PART 3): sum in long, then saturateToInt -- a repeated Double pump (or
+    // any stack of boosts) keeps ADDING entries to boostPT rather than overwriting, so the plain
+    // int .sum() this used to be could wrap past Integer.MAX_VALUE/MIN_VALUE.
     public final int getTempPowerBoost() {
-        return boostPT.values().stream().mapToInt(Pair::getLeft).sum();
+        long total = 0L;
+        for (final Pair<Integer, Integer> p : boostPT.values()) {
+            total += p.getLeft();
+        }
+        return saturateToInt(total);
     }
     public final int getTempToughnessBoost() {
-        return boostPT.values().stream().mapToInt(Pair::getRight).sum();
+        long total = 0L;
+        for (final Pair<Integer, Integer> p : boostPT.values()) {
+            total += p.getRight();
+        }
+        return saturateToInt(total);
     }
 
     public void addPTBoost(final int power, final int toughness, final long timestamp, final long staticId) {
@@ -4777,6 +4925,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         return tap(false, cause, tapper);
     }
     public final boolean tap(boolean attacker, SpellAbility cause, Player tapper) {
+        // moxgate 0040 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(getGame());
+        epoch_.enter();
+        try {
         if (tapped) { return false; }
 
         // Run replacement effects
@@ -4806,18 +4958,34 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         setTapped(true);
         getGame().fireEvent(new GameEventCardTapped(this, true));
         return true;
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final boolean canUntap(Player phase, boolean predict) {
         if (!predict && !tapped) { return false; }
+        // moxgate (RefusalReasonSink, hookfacts): "cantUntap" says which clause refused -- exerted, the "doesn't
+        // untap during your next untap step" keyword, or an Untap replacement on the CantHappen layer (the
+        // note's card is that replacement's host). Same answers; nothing is recorded without a sink.
         if (phase != null && isExertedBy(phase)) {
-            return false;
+            return forge.game.RefusalReasonSink.no("cantUntap", this, "why", "exerted");
         }
         if (phase != null && hasKeyword("This card doesn't untap during your next untap step.")) {
-            return false;
+            return forge.game.RefusalReasonSink.no("cantUntap", this, "why", "keyword");
         }
         Map<AbilityKey, Object> runParams = AbilityKey.mapFromAffected(this);
         runParams.put(AbilityKey.Player, phase);
+        if (forge.game.RefusalReasonSink.active()) {
+            final List<ReplacementEffect> cant = getGame().getReplacementHandler()
+                    .getReplacementList(ReplacementType.Untap, runParams, ReplacementLayer.CantHappen);
+            if (cant.isEmpty()) {
+                return true;
+            }
+            forge.game.RefusalReasonSink.note("cantUntap", cant.get(0).getHostCard(), null, "why", "replacement");
+            return false;
+        }
         return !getGame().getReplacementHandler().cantHappenCheck(ReplacementType.Untap, runParams);
     }
 
@@ -4825,6 +4993,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         return untap(null);
     }
     public final boolean untap(Player phase) {
+        // moxgate 0040 (perf, epoch; class GameEpoch in 0114): action boundary
+        final forge.game.GameEpoch epoch_ = forge.game.GameEpoch.of(getGame());
+        epoch_.enter();
+        try {
         if (!tapped) { return false; }
         if (phase != null && isExertedBy(phase)) {
             return false;
@@ -4842,6 +5014,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         setTapped(false);
         getGame().fireEvent(new GameEventCardTapped(this, false));
         return true;
+    
+        } finally {
+            epoch_.exit();
+        }
     }
 
     public final SpellAbility getSpellAbilityForStaticAbility(final String str, final StaticAbility stAb) {
@@ -5874,8 +6050,12 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         final String type = parsed.type;
         final boolean testFailed = parsed.negated; // a bit counter logical))
 
-        // need to filter out prepared spells for other cards
-        if (getCurrentStateName() == CardStateName.PreparedSpell && isInZone(ZoneType.Exile)) {
+        // need to filter out prepared spells for other cards. Not for the prepared spell ITSELF
+        // while it is being cast or priced (castFrom + castSA set by moveToStack or by the
+        // affordability probe): cost reducers and granted keywords (Convoke) must see it.
+        // moxgate 0040 (PART 5, br-20261019-j7szja): the exemption
+        if (getCurrentStateName() == CardStateName.PreparedSpell && isInZone(ZoneType.Exile)
+                && !(getCastSA() != null && getCastFrom() != null)) {
             return testFailed;
         }
 
@@ -6152,7 +6332,8 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
                 return 0;
             }
         }
-        return getLethal() - getDamage() - getTotalAssignedDamage();
+        // moxgate patch 0040 (br-20261101-o671dn): marked / assigned damage saturate, and so does the difference
+        return Aggregates.saturate((long) getLethal() - getDamage() - getTotalAssignedDamage());
     }
 
     public final int getExcessDamageValue(boolean withDeathtouch) {
@@ -6182,11 +6363,7 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     }
 
     public final int getDamage() {
-        int sum = 0;
-        for (int i : damage.values()) {
-            sum += i;
-        }
-        return sum;
+        return Aggregates.sum(damage.values()); // moxgate patch 0040: saturating (2 x 1.5e9 marked damage wrapped negative)
     }
     public final void setDamage(int damage0) {
         if (getDamage() == damage0) { return; }
@@ -6222,7 +6399,7 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         this.hasBeenDealtExcessDamageThisTurn = bool;
     }
     public final void logExcessDamage(final int n) {
-        excessDamageThisTurnAmount += n;
+        excessDamageThisTurnAmount = Aggregates.addSaturated(excessDamageThisTurnAmount, n); // moxgate patch 0040
     }
     public final int getExcessDamageThisTurn() {
         return excessDamageThisTurnAmount;
@@ -6245,7 +6422,7 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
             return;
         }
         Logger.debug("{} was assigned {} damage by {}", this, assignedDamage0, sourceCard);
-        assignedDamageMap.merge(sourceCard, assignedDamage0, Integer::sum);
+        assignedDamageMap.merge(sourceCard, assignedDamage0, Aggregates::addSaturated); // moxgate patch 0040
         view.updateAssignedDamage(this);
     }
     public final void clearAssignedDamage() {
@@ -6255,11 +6432,7 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     }
 
     public final int getTotalAssignedDamage() {
-        int total = 0;
-        for (Integer assignedDamage : assignedDamageMap.values()) {
-            total += assignedDamage;
-        }
-        return total;
+        return Aggregates.sum(assignedDamageMap.values()); // moxgate patch 0040: saturating
     }
 
     public final boolean canDamagePrevented(final boolean isCombat) {
@@ -6386,7 +6559,7 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
                 damageType = DamageType.M1M1Counters;
             }
             else { // 120.3e
-                damage.merge(Objects.hash(source.getId(), source.getGameTimestamp()), damageIn, Integer::sum);
+                damage.merge(Objects.hash(source.getId(), source.getGameTimestamp()), damageIn, Aggregates::addSaturated);
                 view.updateDamage(this);
             }
 
@@ -6396,7 +6569,8 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
             }
 
             // Play the Damage sound
-            game.fireEvent(new GameEventCardDamaged(CardView.get(this), CardView.get(source), damageIn, damageType));
+            game.fireEvent(new GameEventCardDamaged(CardView.get(this), CardView.get(source), damageIn, damageType, isCombat,
+                    forge.game.event.DamageFacts.of(game, source, this, isCombat, source.isWitherDamage())));
         }
 
         return damageIn;
@@ -6715,8 +6889,14 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     }
     public void setPrepared(final Card eff) {
         if (eff == null && preparedEffect != null) {
+            // moxgate patch: a losing player's Game.onPlayerLost cleanup strips this player's
+            // owned cards out of every OTHER card's remembered list before it reaches
+            // ceaseToExist on the loser's own permanents (CR 800.4). When the prepared spell's
+            // exiled copy and this creature are owned by different players who lose in sequence
+            // (e.g. a temporarily-controlled "prepared" creature), that strip can already have
+            // emptied preparedEffect's remembered list by the time this leaves-play command runs.
             Card prepared = (Card) preparedEffect.getFirstRemembered();
-            if (prepared.isInZone(ZoneType.Exile)) {
+            if (prepared != null && prepared.isInZone(ZoneType.Exile)) {
                 game.getAction().ceaseToExist(prepared, true);
             }
             game.getAction().exileEffect(preparedEffect);
@@ -6905,6 +7085,19 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         removeChangedCardKeywords(bestowTimestamp, 0, updateView);
         removeChangedCardTypes(bestowTimestamp, 0, updateView);
         bestowTimestamp = -1;
+        // moxgate patch 0040 (PART 4, br-20260924-rvhoq5/8hxhgg/fipshe): removing the bestow
+        // keyword/type change does not itself tell the CardView to recompute power/toughness.
+        // CardView.updateState only re-stamps a state view's cached P/T when the card's CURRENT
+        // STATE OBJECT reference changed or the card hasPerpetual() -- neither is true here (no
+        // transform/flip is involved), and GameAction's post-layer sweep only refreshes cards a
+        // static ability CURRENTLY applies to, so a card that just stopped being affected by
+        // Bestow's own "isn't a creature while attached" static is never added to that bucket
+        // either. Every direct caller of this method (Card.unattachFromEntity when the enchanted
+        // permanent leaves play, MagicStack's fizzle handling, GameActionUtil, CounterEffect) ends
+        // a bestow the same way, so this is the one chokepoint that covers all of them.
+        if (updateView) {
+            updatePTforView();
+        }
     }
 
     public final boolean isBestowed() {
@@ -7075,7 +7268,9 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         }
 
         // can't sacrifice it for mana ability if it is already marked as sacrifice
-        if (source != null && source.isManaAbility() && isUsedToPay()) {
+        // moxgate 0096: nor for another cost part of the SAME spell (the emerge / offering sacrifice is deferred
+        // until every part is paid, so the creature is still on the battlefield while the later parts choose)
+        if (source != null && isUsedToPay() && (source.isManaAbility() || source.isSpell())) {
             return false;
         }
 
@@ -7091,6 +7286,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
     }
 
     public final boolean canExiledBy(final SpellAbility source, final boolean effect) {
+        // moxgate 0096: a card already chosen to delve is not exiled twice by another cost part of that spell
+        if (source != null && isUsedToPay() && (source.isManaAbility() || source.isSpell())) {
+            return false;
+        }
         return !StaticAbilityCantExile.cantExile(this, source, effect);
     }
 
@@ -7309,7 +7508,16 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         setFoughtThisTurn(false);
         turnedFaceUpThisTurn = false;
         clearMustBlockCards();
-        getDamageHistory().setCreatureAttackedLastTurnOf(turn, getDamageHistory().getCreatureAttacksThisTurn() > 0);
+        // moxgate 2HG stage 3: the team's turn is every head's turn (the single active player outside a shared-turns game)
+        final boolean attackedThisTurn = getDamageHistory().getCreatureAttacksThisTurn() > 0;
+        getDamageHistory().setCreatureAttackedLastTurnOf(turn, attackedThisTurn);
+        if (turn != null) {
+            for (final Player head : turn.getGame().getPhaseHandler().getActivePlayers()) {
+                if (head != turn) {
+                    getDamageHistory().setCreatureAttackedLastTurnOf(head, attackedThisTurn);
+                }
+            }
+        }
         getDamageHistory().newTurn();
         damageReceivedLastTurn = damageReceivedThisTurn;
         damageReceivedThisTurn = Lists.newArrayList();
@@ -7486,6 +7694,7 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         if (isInPlay()) {
             return;
         }
+        if (game.getRules().isTreachery() && sa.isKeyword(Keyword.UNVEIL)) { return; } // moxgate 0040: treachery unveil is a special action, not a state change (the face-down identity stays face down until it resolves)
         if (sa.isBestow()) {
             animateBestow();
         }
@@ -7523,6 +7732,24 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         return getAllPossibleAbilities(player, removeUnplayable, null);
     }
     public List<SpellAbility> getAllPossibleAbilities(final Player player, final boolean removeUnplayable, final Multimap<SpellAbility, SpellAbility> unhiddenAltCost) {
+        final List<SpellAbility> abilities = getAbilityCandidates(player, unhiddenAltCost);
+        abilities.removeIf(sa -> {
+            sa.setActivatingPlayer(player);
+            // fix things like retrace
+            // check only if SA can't be cast normally
+            return !sa.canPlay(true) && (removeUnplayable || !sa.isPossible());
+        });
+
+        return abilities;
+    }
+
+    /**
+     * moxgate patch 0040: every ability the engine generates for this card for {@code player} (the card's own faces,
+     * generated alternative costs, the unlock / turn-face-up special actions), BEFORE {@link #getAllPossibleAbilities}
+     * drops what {@code canPlay} refuses. A caller that explains a refusal (AvailableActions.plays) needs the refused
+     * ones. Not zone-filtered either: a face the card's current zone does not support is in the list.
+     */
+    public List<SpellAbility> getAbilityCandidates(final Player player, final Multimap<SpellAbility, SpellAbility> unhiddenAltCost) {
         CardState oState = getOriginalState(CardStateName.Original);
         final List<SpellAbility> abilities = Lists.newArrayList();
         Consumer<SpellAbility> consumer = sa -> {
@@ -7552,6 +7779,10 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
             }
             for (KeywordInterface k : oState.getCachedKeyword(Keyword.DOUBLE_AGENDA)) {
                 abilities.addAll(k.getAbilities());
+            }
+            // moxgate 0040 treachery: a face-down identity offers its Unveil special action (702.TR01c)
+            if (getGame().getRules().isTreachery()) {
+                abilities.addAll(forge.game.IdentityRules.unveilAbilities(oState));
             }
         }
         // Add Modal Spells
@@ -7602,13 +7833,6 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
                 }
             }
         }
-
-        abilities.removeIf(sa -> {
-            sa.setActivatingPlayer(player);
-            // fix things like retrace
-            // check only if SA can't be cast normally
-            return !sa.canPlay(true) && (removeUnplayable || !sa.isPossible());
-        });
 
         return abilities;
     }
