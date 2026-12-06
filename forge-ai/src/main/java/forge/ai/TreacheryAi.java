@@ -254,12 +254,11 @@ public final class TreacheryAi {
             final Card nearUltimate = ComputerUtilCard.getBestPlaneswalkerToDamage(walkerPool);
             return nearUltimate != null ? nearUltimate : ComputerUtilCard.getBestPlaneswalkerAI(walkerPool);
         }
-        final List<Card> battlePool = bestTier(battles, tiers, bestPlayer);
-        final List<Card> own = new ArrayList<>(battlePool);
+        // moxgate 0155: only the AI's OWN battle (stock never attacks another player's: defeating it flips the back face for them)
+        final List<Card> own = new ArrayList<>(bestTier(battles, tiers, bestPlayer));
         own.removeIf(b -> b.getController() != ai);
-        final List<Card> pickFrom = own.isEmpty() ? battlePool : own;
-        if (!pickFrom.isEmpty()) {
-            return Collections.min(pickFrom, CardPredicates.compareByCounterType(CounterEnumType.DEFENSE));
+        if (!own.isEmpty()) {
+            return Collections.min(own, CardPredicates.compareByCounterType(CounterEnumType.DEFENSE));
         }
         return player != null ? player : tiers.keySet().iterator().next();
     }
