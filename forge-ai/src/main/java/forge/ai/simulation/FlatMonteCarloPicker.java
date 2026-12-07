@@ -165,6 +165,29 @@ public final class FlatMonteCarloPicker {
         return rt.totalMemory() - rt.freeMemory() > rt.maxMemory() * 0.85;
     }
 
+    /**
+     * moxgate 0159: scores a rollout leaf in place of (or blended with) the heuristic position score, so a learned value
+     * can be tried as the search's evaluator without touching the search itself. Called on the game thread with the
+     * simulated game; it must not change that game.
+     */
+    @FunctionalInterface
+    public interface LeafEvaluator {
+        /** The leaf's value for {@code simAi} in evaluator points, given the heuristic value; null keeps the heuristic value. */
+        Long value(Game simGame, Player simAi, long heuristicValue);
+    }
+
+    /** moxgate 0159: how many leaves a learned evaluator scored, and how many times it failed (kept the heuristic). */
+    private static final java.util.concurrent.atomic.AtomicLong LEAF_CALLS = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong LEAF_FAILURES = new java.util.concurrent.atomic.AtomicLong();
+
+    public static long getLeafCalls() {
+        return LEAF_CALLS.get();
+    }
+
+    public static long getLeafFailures() {
+        return LEAF_FAILURES.get();
+    }
+
     /** Tunable parameters, normally read from the AI profile with {@link #fromProfile}. */
     public static final class Config implements Cloneable {
         /** How many of the heuristic-approved plays are compared (the hold option comes on top). */
@@ -248,6 +271,8 @@ public final class FlatMonteCarloPicker {
         public boolean landChoice = true;
         /** Also decide on the opponent's turn: responses on the stack and instant-speed plays at their end step. */
         public boolean reactive = true;
+        /** moxgate 0159: a learned evaluator of rollout leaves (the host's value network), null = the heuristic score only. */
+        public LeafEvaluator leaf;
 
         public static Config fromProfile(final AiController ai, final Player player) {
             final Config cfg = new Config();
@@ -1935,6 +1960,18 @@ public final class FlatMonteCarloPicker {
         if (cand != null && cand.sa != null) {
             value += StrategicEvaluator.selectionBonus(cand.sa, cfg) + TutorPlan.bonus(cand.sa, cfg) + SpecialActions.bonus(cand.sa, cfg)
                     + HandAbilities.bonus(cand.sa, cfg);
+        }
+        if (cfg.leaf != null) {
+            // moxgate 0159: the learned leaf value; a failure keeps the heuristic value (the search must not die of it)
+            LEAF_CALLS.incrementAndGet();
+            try {
+                final Long learned = cfg.leaf.value(simGame, simAi, value);
+                if (learned != null) {
+                    value = learned;
+                }
+            } catch (final RuntimeException e) {
+                LEAF_FAILURES.incrementAndGet();
+            }
         }
         return Math.max(LOSS_VALUE + 1, Math.min(WIN_VALUE - 1, value));
     }

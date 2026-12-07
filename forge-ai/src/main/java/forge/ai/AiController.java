@@ -135,6 +135,8 @@ public class AiController {
     /** Per player switch for comparisons and tests: null follows the game-wide setting. */
     private Boolean flatMcOverride;
     private Boolean flatMcMaxOverride;
+    /** moxgate 0159: the learned leaf evaluator of this player's flat Monte Carlo search, null = heuristic only. */
+    private FlatMonteCarloPicker.LeafEvaluator flatMcLeaf;
 
     /**
      * Casts and activations that could not be put on the stack this turn (illegal targets), by card and ability, to
@@ -2410,6 +2412,7 @@ public class AiController {
             flatMcTurnSpentNanos = 0;
         }
         final FlatMonteCarloPicker.Config cfg = FlatMonteCarloPicker.Config.fromProfile(this, player);
+        cfg.leaf = flatMcLeaf; // moxgate 0159
         if (flatMcMaxOverride != null ? flatMcMaxOverride : game.getAIFlatMonteCarloMax()) {
             cfg.maximized();
         } else if (game.getAIFlatMonteCarloLite()) {
@@ -2605,6 +2608,11 @@ public class AiController {
     /** Forces maximum strength on or off for this player; null follows the game (on for desktop matches). */
     public void setFlatMonteCarloMaxOverride(final Boolean enabled) {
         flatMcMaxOverride = enabled;
+    }
+
+    /** moxgate 0159: score this player's rollout leaves with a learned evaluator (null = the heuristic score only). */
+    public void setFlatMonteCarloLeaf(final FlatMonteCarloPicker.LeafEvaluator leaf) {
+        flatMcLeaf = leaf;
     }
 
     void noteFlatMcOutcome(final String reason) {
