@@ -7879,6 +7879,11 @@ public class Card extends GameEntity implements Comparable<Card>, IHasSVars, ITr
         }
 
         final String name = getName();
+        // moxgate 0158: a nameless object (the copy of a face-down permanent, CR 707.2) has no printed card; looking
+        // the blank name up threw ArrayIndexOutOfBounds in CardDb.CardRequest.fromString
+        if (StringUtils.isBlank(name)) {
+            return null;
+        }
         final String set = getSetCode();
 
         if (StringUtils.isNotBlank(set)) {
