@@ -292,7 +292,10 @@ public class CopyPermanentEffect extends TokenEffectBase {
 
             int id = newOwner == null ? 0 : newOwner.getGame().nextCardId();
             // need to create a physical card first, i need the original card faces
-            if (original.getPaperCard() == null) {
+            // moxgate 0158: a FACE-DOWN original copies only its face-down 2/2 (CR 707.2), so the token must not be built
+            // from the hidden card: a face-down Room made a split-card token with no LeftSplit state (NPE in CardView,
+            // killed the game) and any face-down card leaked its identity to the token
+            if (original.getPaperCard() == null || original.isFaceDown()) {
                 // a token made from its own characteristics (not from a card script) has no paper card to rebuild
                 // the faces from; the states copied below carry everything the copy needs
                 copy = new Card(id, host.getGame());
