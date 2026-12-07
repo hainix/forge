@@ -137,6 +137,8 @@ public class AiController {
     private Boolean flatMcMaxOverride;
     /** moxgate 0159: the learned leaf evaluator of this player's flat Monte Carlo search, null = heuristic only. */
     private FlatMonteCarloPicker.LeafEvaluator flatMcLeaf;
+    /** moxgate 0160: the learned policy proposing candidates to this player's flat Monte Carlo search, null = none. */
+    private FlatMonteCarloPicker.Proposer flatMcProposer;
 
     /**
      * Casts and activations that could not be put on the stack this turn (illegal targets), by card and ability, to
@@ -2212,6 +2214,7 @@ public class AiController {
             if (discover) {
                 approved = FlatMonteCarloPicker.diversify(approved, mcCfg.maxCandidates);
             }
+            FlatMonteCarloPicker.addProposedPlays(player, saList, approved, extras, mcCfg); // moxgate 0160
             FlatMonteCarloStats.noteDecisionPoint(approved.size(), mcCfg == null);
             try {
                 chosenSa = refineWithFlatMonteCarlo(approved, extras, mcCfg, FlatMonteCarloPicker.Mode.MAIN);
@@ -2413,6 +2416,7 @@ public class AiController {
         }
         final FlatMonteCarloPicker.Config cfg = FlatMonteCarloPicker.Config.fromProfile(this, player);
         cfg.leaf = flatMcLeaf; // moxgate 0159
+        cfg.proposer = flatMcProposer; // moxgate 0160
         if (flatMcMaxOverride != null ? flatMcMaxOverride : game.getAIFlatMonteCarloMax()) {
             cfg.maximized();
         } else if (game.getAIFlatMonteCarloLite()) {
@@ -2613,6 +2617,11 @@ public class AiController {
     /** moxgate 0159: score this player's rollout leaves with a learned evaluator (null = the heuristic score only). */
     public void setFlatMonteCarloLeaf(final FlatMonteCarloPicker.LeafEvaluator leaf) {
         flatMcLeaf = leaf;
+    }
+
+    /** moxgate 0160: let a learned policy propose candidates to this player's search (null = the heuristics' only). */
+    public void setFlatMonteCarloProposer(final FlatMonteCarloPicker.Proposer proposer) {
+        flatMcProposer = proposer;
     }
 
     void noteFlatMcOutcome(final String reason) {

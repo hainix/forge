@@ -176,6 +176,58 @@ public final class FlatMonteCarloPicker {
         Long value(Game simGame, Player simAi, long heuristicValue);
     }
 
+    /**
+     * moxgate 0160: a learned policy's proposals for the search (the policy prior of expert iteration): its preferred plays
+     * become candidates even when the heuristics did not approve them, and its attack is compared with the heuristic sets.
+     * Called on the game thread with the real game; it must not change it.
+     */
+    public interface Proposer {
+        /** The policy's preferred plays, best first, each an element of {@code legal}; a null element means "pass". */
+        List<SpellAbility> plays(Player ai, List<SpellAbility> legal);
+
+        /** The policy's attack (attacker to defender, empty = no attack), or null for none to propose. */
+        Map<Card, GameEntity> attack(Player ai, forge.game.combat.Combat combat);
+    }
+
+    /** moxgate 0160: proposals made and proposer failures (a failure proposes nothing). */
+    private static final java.util.concurrent.atomic.AtomicLong PROPOSALS = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong PROPOSER_FAILURES = new java.util.concurrent.atomic.AtomicLong();
+
+    public static long getProposals() {
+        return PROPOSALS.get();
+    }
+
+    public static long getProposerFailures() {
+        return PROPOSER_FAILURES.get();
+    }
+
+    /** moxgate 0160: the proposer's plays, put FIRST among {@code extras} (so the extras cap cannot drop them); notes a pass. */
+    public static void addProposedPlays(final Player ai, final List<SpellAbility> legal, final List<SpellAbility> approved,
+                                        final List<SpellAbility> extras, final Config cfg) {
+        if (cfg == null || cfg.proposer == null) {
+            return;
+        }
+        try {
+            final List<SpellAbility> proposed = cfg.proposer.plays(ai, legal);
+            if (proposed == null) {
+                return;
+            }
+            final List<SpellAbility> front = new ArrayList<>();
+            for (final SpellAbility sa : proposed) {
+                if (sa == null) {
+                    cfg.proposedPass = true;
+                } else if (!approved.contains(sa) && !front.contains(sa)) {
+                    front.add(sa);
+                }
+            }
+            extras.removeAll(front);
+            extras.addAll(0, front);
+            PROPOSALS.incrementAndGet();
+        } catch (final RuntimeException e) {
+            PROPOSER_FAILURES.incrementAndGet();
+        }
+    }
+
     /** moxgate 0159: how many leaves a learned evaluator scored, and how many times it failed (kept the heuristic). */
     private static final java.util.concurrent.atomic.AtomicLong LEAF_CALLS = new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.AtomicLong LEAF_FAILURES = new java.util.concurrent.atomic.AtomicLong();
@@ -273,6 +325,10 @@ public final class FlatMonteCarloPicker {
         public boolean reactive = true;
         /** moxgate 0159: a learned evaluator of rollout leaves (the host's value network), null = the heuristic score only. */
         public LeafEvaluator leaf;
+        /** moxgate 0160: a learned policy that proposes candidates the heuristics may not have, null = none. */
+        public Proposer proposer;
+        /** moxgate 0160: the proposer prefers passing: compare holding even where the heuristics would not. */
+        public boolean proposedPass;
 
         public static Config fromProfile(final AiController ai, final Player player) {
             final Config cfg = new Config();
@@ -890,7 +946,8 @@ public final class FlatMonteCarloPicker {
         cands.add(approved.isEmpty() ? new Candidate((SpellAbility) null) : new Candidate(approved.get(0)));
         // On the opponent's turn passing is always an option, and the plays are compared against it; on the AI's own
         // turn holding is only worth comparing when there is an instant to keep the mana up for.
-        final boolean passOption = mode != Mode.MAIN || cfg.considerHolding && !cfg.holdForbidden && isHoldPossible(player);
+        final boolean passOption = mode != Mode.MAIN || cfg.considerHolding && !cfg.holdForbidden && isHoldPossible(player)
+                || cfg.proposedPass; // moxgate 0160: the policy wants to pass, so passing is compared
         if (!approved.isEmpty() && passOption) {
             cands.add(new Candidate((SpellAbility) null));
         }
@@ -1762,7 +1819,7 @@ public final class FlatMonteCarloPicker {
     public static Result chooseAttack(final Player player, final forge.game.combat.Combat combat, final Config cfg) {
         final long start = System.nanoTime();
         try {
-            final List<Candidate> cands = buildAttackCandidates(player, combat);
+            final List<Candidate> cands = buildAttackCandidates(player, combat, cfg);
             if (cands.size() < 2) {
                 return Result.keepHeuristic(null, "single-candidate");
             }
@@ -1777,7 +1834,7 @@ public final class FlatMonteCarloPicker {
         }
     }
 
-    private static List<Candidate> buildAttackCandidates(final Player player, final forge.game.combat.Combat combat) {
+    private static List<Candidate> buildAttackCandidates(final Player player, final forge.game.combat.Combat combat, final Config cfg) {
         final Map<Card, GameEntity> heuristic = new LinkedHashMap<>();
         final Map<GameEntity, Integer> perDefender = new HashMap<>();
         for (final Card c : combat.getAttackers()) {
@@ -1801,6 +1858,18 @@ public final class FlatMonteCarloPicker {
         final List<Candidate> cands = new ArrayList<>();
         final Set<String> seen = new HashSet<>();
         addAttackCandidate(cands, seen, heuristic); // index 0: what the heuristics would do
+        if (cfg != null && cfg.proposer != null) {
+            // moxgate 0160: the policy's attack comes right after, so the candidate cap never drops it
+            try {
+                final Map<Card, GameEntity> proposed = cfg.proposer.attack(player, combat);
+                if (proposed != null) {
+                    addAttackCandidate(cands, seen, new LinkedHashMap<>(proposed));
+                    PROPOSALS.incrementAndGet();
+                }
+            } catch (final RuntimeException e) {
+                PROPOSER_FAILURES.incrementAndGet();
+            }
+        }
         if (main == null) {
             return cands;
         }
