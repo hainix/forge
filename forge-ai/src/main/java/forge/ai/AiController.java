@@ -139,6 +139,8 @@ public class AiController {
     private FlatMonteCarloPicker.LeafEvaluator flatMcLeaf;
     /** moxgate 0160: the learned policy proposing candidates to this player's flat Monte Carlo search, null = none. */
     private FlatMonteCarloPicker.Proposer flatMcProposer;
+    /** moxgate 0161: offline labelling mode, samples per candidate (see {@link FlatMonteCarloPicker.Config#deepLabelling}); null = off. */
+    private Integer flatMcDeep;
 
     /**
      * Casts and activations that could not be put on the stack this turn (illegal targets), by card and ability, to
@@ -1640,7 +1642,7 @@ public class AiController {
         // 12/2/10(sol) the decision making here has moved to getAttackers()
         final AiAttackController aiAtk = new AiAttackController(attacker);
         final long id = AITimeoutTracker.key(game.getId(), player.getId());
-        final long timeoutNanos = TimeUnit.SECONDS.toNanos(game.getAITimeout());
+        final long timeoutNanos = thinkingTimeoutNanos();
         AITimeoutTracker.begin(id, timeoutNanos);
         Object limit = null;
         try {
@@ -1713,7 +1715,7 @@ public class AiController {
      */
     public List<SpellAbility> chooseSpellAbilityToPlay() {
         final long id = AITimeoutTracker.key(game.getId(), player.getId());
-        final long timeoutNanos = TimeUnit.SECONDS.toNanos(game.getAITimeout());
+        final long timeoutNanos = thinkingTimeoutNanos();
         AITimeoutTracker.begin(id, timeoutNanos);
         final Object limit = AITimeoutTracker.arm(AITimeoutTracker.deadlineNanos(id, timeoutNanos), false);
         try {
@@ -2417,6 +2419,11 @@ public class AiController {
         final FlatMonteCarloPicker.Config cfg = FlatMonteCarloPicker.Config.fromProfile(this, player);
         cfg.leaf = flatMcLeaf; // moxgate 0159
         cfg.proposer = flatMcProposer; // moxgate 0160
+        if (flatMcDeep != null) {
+            // moxgate 0161: offline labelling: maximum strength with a fixed sample count per line and no limits. No slow-trip
+            // shrink and no per-turn budget either: there is no clock to be too slow for.
+            return cfg.deepLabelling(flatMcDeep);
+        }
         if (flatMcMaxOverride != null ? flatMcMaxOverride : game.getAIFlatMonteCarloMax()) {
             cfg.maximized();
         } else if (game.getAIFlatMonteCarloLite()) {
@@ -2624,7 +2631,36 @@ public class AiController {
         flatMcProposer = proposer;
     }
 
+    /**
+     * moxgate 0161 (flatmc-deep): OFFLINE LABELLING for this player. With a number, flat Monte Carlo runs at maximum strength
+     * with exactly that many rollouts for every candidate, no pruning, no time limit and no slow pause, so that each option's
+     * value is the mean of many samples (a line that wins outright still ends the search early). Never use it at play time.
+     * Null (the default) leaves the search exactly as it was.
+     */
+    public void setFlatMonteCarloDeep(final Integer rolloutsPerCandidate) {
+        if (rolloutsPerCandidate != null && rolloutsPerCandidate < 1) {
+            throw new IllegalArgumentException("deep labelling needs at least one rollout per candidate, got " + rolloutsPerCandidate);
+        }
+        flatMcDeep = rolloutsPerCandidate;
+    }
+
+    /** moxgate 0161: the labelling sample count set with {@link #setFlatMonteCarloDeep}, null = off. */
+    public Integer getFlatMonteCarloDeep() {
+        return flatMcDeep;
+    }
+
+    /**
+     * How long one thinking session of this player may last: the game's AI timeout, or for a labelling seat
+     * ({@link #setFlatMonteCarloDeep}) a very long, still finite, time that does not cut the search off.
+     */
+    public long thinkingTimeoutNanos() {
+        return flatMcDeep != null ? FlatMonteCarloPicker.DEEP_TURN_NANOS : TimeUnit.SECONDS.toNanos(game.getAITimeout());
+    }
+
     void noteFlatMcOutcome(final String reason) {
+        if (flatMcDeep != null && ("too-slow".equals(reason) || "no-time".equals(reason))) {
+            return; // moxgate 0161: a labelling search has no clock to be too slow for: it never pauses or shrinks
+        }
         if ("error".equals(reason)) {
             if (++flatMcErrors >= 3) {
                 flatMcTripped = true;
@@ -2905,7 +2941,7 @@ public class AiController {
         final boolean massReanimation = combos.isMassReanimationDeck(player);
         final boolean darkDepths = combos.has(ComboPlan.Kind.DARK_DEPTHS);
         final long aiId = AITimeoutTracker.key(game.getId(), player.getId());
-        final long timeoutNanos = TimeUnit.SECONDS.toNanos(game.getAITimeout());
+        final long timeoutNanos = thinkingTimeoutNanos();
         AITimeoutTracker.begin(aiId, timeoutNanos);
         final long deadlineNanos = AITimeoutTracker.deadlineNanos(aiId, timeoutNanos);
         FutureTask<List<SpellAbility>> future = new FutureTask<>(() -> {

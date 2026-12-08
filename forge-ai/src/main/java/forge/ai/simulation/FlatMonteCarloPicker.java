@@ -67,6 +67,14 @@ public final class FlatMonteCarloPicker {
     private static final long SEED_STEP = 0x9E3779B97F4A7C15L;
     /** The second rollout (needed to compare anything) may take this many budgets in total. */
     private static final int HARD_DEADLINE_FACTOR = 2;
+    /**
+     * moxgate 0161 (flatmc-deep): the "no time limit" of the offline labelling mode is a large FINITE budget, so that the
+     * deadline arithmetic ({@code start + factor * budget}) can never wrap round: 30 minutes a decision, 24 hours a turn.
+     */
+    public static final long DEEP_DECISION_NANOS = TimeUnit.MINUTES.toNanos(30);
+    public static final long DEEP_TURN_NANOS = TimeUnit.HOURS.toNanos(24);
+    /** No decision budget is ever used above this, whatever the profile or a caller asked for: twice it still fits a long. */
+    private static final long MAX_BUDGET_NANOS = TimeUnit.DAYS.toNanos(1);
     /** -Dflatmc.trace=true prints the rollout values of every decision to stderr, for diagnosing the AI. */
     private static final boolean TRACE = Boolean.getBoolean("flatmc.trace");
     // Maximum strength (desktop) settings, see Config.maximized().
@@ -329,6 +337,11 @@ public final class FlatMonteCarloPicker {
         public Proposer proposer;
         /** moxgate 0160: the proposer prefers passing: compare holding even where the heuristics would not. */
         public boolean proposedPass;
+        /**
+         * moxgate 0161: offline labelling mode, see {@link #deepLabelling}. The decision is not limited by the AI timeout
+         * of the game either, and a line that wins outright still ends the search early ("wins").
+         */
+        public boolean deep;
 
         public static Config fromProfile(final AiController ai, final Player player) {
             final Config cfg = new Config();
@@ -389,6 +402,32 @@ public final class FlatMonteCarloPicker {
             // Look at the opponent's next turn too (their plays and their attack into the AI's blockers): this is what
             // turns the end-of-turn guess about crack-backs and removal into something the rollouts actually saw.
             opponentLookaheadPercent = Math.max(opponentLookaheadPercent, LOOKAHEAD_PERCENT_DESKTOP);
+            return this;
+        }
+
+        /**
+         * moxgate 0161 (flatmc-deep): the offline LABELLING mode, never used at play time. Maximum strength first
+         * ({@link #maximized}), then exactly {@code rollouts} samples for every candidate: no pruning (so no line stops
+         * early and no extra rounds), no scaling of the candidate list to the device, and no time limit (a decision may
+         * take {@link #DEEP_DECISION_NANOS}, a turn {@link #DEEP_TURN_NANOS}; large but finite, so deadline arithmetic
+         * cannot overflow). The search then returns every valid candidate with the same number of samples, which is what
+         * a soft-target label needs. A line that wins the game outright still ends the decision early.
+         *
+         * @param rollouts samples per candidate, at least 1
+         */
+        public Config deepLabelling(final int rollouts) {
+            if (rollouts < 1) {
+                throw new IllegalArgumentException("deep labelling needs at least one rollout per candidate, got " + rollouts);
+            }
+            maximized();
+            deep = true;
+            rolloutsPerCandidate = rollouts;
+            pruning = false;
+            extraRounds = 0;
+            scaleToDevice = false;
+            lookaheadMaxCandidates = 0;
+            budgetNanos = DEEP_DECISION_NANOS;
+            turnBudgetNanos = DEEP_TURN_NANOS;
             return this;
         }
 
@@ -625,7 +664,10 @@ public final class FlatMonteCarloPicker {
             return Result.keepHeuristic(heuristicChoice, "low-memory");
         }
 
-        final long budget = Math.min(cfg.budgetNanos, AITimeoutTracker.remainingNanos() / 2);
+        // moxgate 0161: a labelling decision has no AI timeout to share (the controller arms the thread with a very long one
+        // for it); any other decision never plans on more than a day, so twice its budget cannot wrap round
+        final long budget = Math.min(Math.min(cfg.budgetNanos, MAX_BUDGET_NANOS),
+                cfg.deep ? Long.MAX_VALUE : AITimeoutTracker.remainingNanos() / 2);
         if (budget <= 0) {
             return Result.keepHeuristic(heuristicChoice, "no-time");
         }
