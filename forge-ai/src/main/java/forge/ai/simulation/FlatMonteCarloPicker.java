@@ -342,6 +342,12 @@ public final class FlatMonteCarloPicker {
          * of the game either, and a line that wins outright still ends the search early ("wins").
          */
         public boolean deep;
+        /**
+         * moxgate 0162: OMNISCIENT rollouts (an experiment: does seeing the hidden cards make a better teacher?). The copy of the
+         * game a rollout plays is not re-dealt ({@link HiddenInfoShuffler} is skipped), so it holds the opponent's real hand and
+         * both libraries in their real order. Off by default: then the hidden cards are re-dealt as always.
+         */
+        public boolean omniscient;
 
         public static Config fromProfile(final AiController ai, final Player player) {
             final Config cfg = new Config();
@@ -1780,7 +1786,9 @@ public final class FlatMonteCarloPicker {
             final Game simGame = sim.getSimulatedGameState();
             final Player simAi = sim.getSimulatedAiPlayer();
             simGame.AI_TIMEOUT = Math.min(simGame.AI_TIMEOUT, ROLLOUT_AI_TIMEOUT_SECONDS);
-            HiddenInfoShuffler.shuffle(simGame, sim.getGameCopier(), player, new Random(seed ^ HIDDEN_INFO_SALT));
+            if (!cfg.omniscient) {
+                HiddenInfoShuffler.shuffle(simGame, sim.getGameCopier(), player, new Random(seed ^ HIDDEN_INFO_SALT));
+            }
 
             final Long value;
             switch (mode) {

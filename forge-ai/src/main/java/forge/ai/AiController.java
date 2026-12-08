@@ -141,6 +141,8 @@ public class AiController {
     private FlatMonteCarloPicker.Proposer flatMcProposer;
     /** moxgate 0161: offline labelling mode, samples per candidate (see {@link FlatMonteCarloPicker.Config#deepLabelling}); null = off. */
     private Integer flatMcDeep;
+    /** moxgate 0162: flat Monte Carlo rollouts keep the true hidden cards (no re-deal), see {@link FlatMonteCarloPicker.Config#omniscient}. */
+    private boolean flatMcOmniscient;
 
     /**
      * Casts and activations that could not be put on the stack this turn (illegal targets), by card and ability, to
@@ -2419,6 +2421,7 @@ public class AiController {
         final FlatMonteCarloPicker.Config cfg = FlatMonteCarloPicker.Config.fromProfile(this, player);
         cfg.leaf = flatMcLeaf; // moxgate 0159
         cfg.proposer = flatMcProposer; // moxgate 0160
+        cfg.omniscient = flatMcOmniscient; // moxgate 0162
         if (flatMcDeep != null) {
             // moxgate 0161: offline labelling: maximum strength with a fixed sample count per line and no limits. No slow-trip
             // shrink and no per-turn budget either: there is no clock to be too slow for.
@@ -2642,6 +2645,19 @@ public class AiController {
             throw new IllegalArgumentException("deep labelling needs at least one rollout per candidate, got " + rolloutsPerCandidate);
         }
         flatMcDeep = rolloutsPerCandidate;
+    }
+
+    /**
+     * moxgate 0162 (flatmc-omniscient): EXPERIMENT. With true, this player's flat Monte Carlo rollouts play the true game, not a
+     * re-dealt one: the opponent's real hand and the real order of both libraries. False (the default) is the ordinary search.
+     */
+    public void setFlatMonteCarloOmniscient(final boolean omniscient) {
+        flatMcOmniscient = omniscient;
+    }
+
+    /** moxgate 0162: whether this player's rollouts see the hidden cards, see {@link #setFlatMonteCarloOmniscient}. */
+    public boolean isFlatMonteCarloOmniscient() {
+        return flatMcOmniscient;
     }
 
     /** moxgate 0161: the labelling sample count set with {@link #setFlatMonteCarloDeep}, null = off. */
