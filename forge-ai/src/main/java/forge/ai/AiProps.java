@@ -192,6 +192,8 @@ public enum AiProps {
     FLAT_MC_THREADS("1"),
     /** moxgate 0264: rollout copies skip the whole-board static passes their epoch proves redundant. */
     FLAT_MC_SKIP_STATIC("false"),
+    /** moxgate 0265: once the turn budget is spent, still look this long for a line that wins outright (0 = no search, as before). */
+    FLAT_MC_WIN_CHECK_MS("0"),
     /** off, auto (read the deck) or one of aggro, burn, control, combo, ramp, midrange. */
     FLAT_MC_DECK_PLAN("auto"),
     /** Mulligan and bottom cards by the deck plan (see OpeningHand); also part of maximum strength. */

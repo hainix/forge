@@ -362,6 +362,28 @@ public final class FlatMonteCarloPicker {
          * of them). A speed setting, so maximized keeps it.
          */
         public boolean skipStaticInRollouts = false;
+        /**
+         * moxgate 0265 (cheap search): once the turn budget is spent, a decision still gets this long to look for a line that
+         * wins the game outright ({@link #winCheck}); 0 = no search past the turn budget, as before. A time setting: maximized
+         * keeps it.
+         */
+        public long winCheckNanos = 0;
+        /** moxgate 0265: this search only looks for a line that wins outright; anything else keeps the heuristics' play. */
+        public boolean winsOnly = false;
+
+        /**
+         * moxgate 0265: the search for a decision made after the turn budget is spent: one round of one rollout per line,
+         * without the look-ahead (a win shows at the end of the AI's own turn), within {@link #winCheckNanos}. Only a line that
+         * wins outright is taken (reason "wins"); otherwise the result is "no-win", not decided by the rollouts.
+         */
+        public Config winCheck() {
+            winsOnly = true;
+            rolloutsPerCandidate = 1;
+            extraRounds = 0;
+            opponentLookaheadPercent = 0;
+            budgetNanos = winCheckNanos;
+            return this;
+        }
         /** Value held-up cards by what they do (counter, removal, trick, flash creature) instead of mana cost alone. */
         public boolean categoryHold = true;
         /** Long hands get longer playouts even when they do not look like a combo hand. */
@@ -455,6 +477,7 @@ public final class FlatMonteCarloPicker {
             cfg.stopWhenRepeated = ai.getBoolProperty(AiProps.FLAT_MC_STOP_REPEATED);
             cfg.rolloutThreads = intProp(ai, AiProps.FLAT_MC_THREADS, 1, 16);
             cfg.skipStaticInRollouts = ai.getBoolProperty(AiProps.FLAT_MC_SKIP_STATIC);
+            cfg.winCheckNanos = TimeUnit.MILLISECONDS.toNanos(intProp(ai, AiProps.FLAT_MC_WIN_CHECK_MS, 0, 10000));
             cfg.plan = ai.deckPlan(player);
             cfg.riskWeightPercent = cfg.riskWeightPercent * cfg.plan.riskPercent / 100;
             cfg.landChoice = ai.getBoolProperty(AiProps.FLAT_MC_LAND_CHOICE);
@@ -944,6 +967,11 @@ public final class FlatMonteCarloPicker {
             }
         }
 
+        if (cfg.winsOnly) {
+            // moxgate 0265: no line won outright, and a win check compares nothing else: the heuristics' play stands
+            return observed(cfg, new Result(heuristicChoice, heuristicChoice == null, false, evaluated, rollouts,
+                    System.nanoTime() - start, "no-win", prunedCount), -1);
+        }
         final long elapsed = System.nanoTime() - start;
         if (elapsed > SLOW_DECISION_NANOS) {
             FlatMonteCarloStats.noteSlow(mode + " " + (elapsed / 1_000_000) + "ms: candidates=" + n + " evaluated=" + evaluated

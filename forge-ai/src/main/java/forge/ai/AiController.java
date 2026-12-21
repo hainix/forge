@@ -1750,7 +1750,7 @@ public class AiController {
             return heuristicAbilities;
         }
         final FlatMonteCarloPicker.Config cfg = flatMonteCarloConfig();
-        if (cfg == null || !cfg.landChoice) {
+        if (cfg == null || !cfg.landChoice || cfg.winsOnly) {
             return heuristicAbilities;
         }
         final Set<String> names = new HashSet<>();
@@ -2304,7 +2304,7 @@ public class AiController {
     private SpellAbility chooseReactively(final FlatMonteCarloPicker.Mode mode, final List<SpellAbility> saList,
                                           final SpellAbility heuristicCounter, final CardCollection cards, final SpellAbility top) {
         final FlatMonteCarloPicker.Config cfg = flatMonteCarloConfig();
-        if (cfg == null || !cfg.reactive) {
+        if (cfg == null || !cfg.reactive || cfg.winsOnly) {
             return heuristicCounter != null ? heuristicCounter : chooseSpellAbilityToPlayFromList(saList, true);
         }
         if (mode == FlatMonteCarloPicker.Mode.END_STEP) {
@@ -2443,8 +2443,12 @@ public class AiController {
             cfg.opponentLookaheadPercent = 0;
         }
         final long left = cfg.turnBudgetNanos - flatMcTurnSpentNanos;
-        if (left <= 0 || cfg.budgetNanos <= 0) {
+        if (cfg.budgetNanos <= 0) {
             return null;
+        }
+        if (left <= 0) {
+            // moxgate 0265: the turn budget is spent; with a win check the decision still looks for a line that wins outright
+            return cfg.winCheckNanos > 0 ? cfg.winCheck() : null;
         }
         cfg.budgetNanos = Math.min(cfg.budgetNanos, left);
         return cfg;
