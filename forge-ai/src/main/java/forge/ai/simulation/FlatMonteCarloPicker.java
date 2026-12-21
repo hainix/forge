@@ -27,9 +27,15 @@ import forge.util.AITimeoutTracker;
 import forge.util.MyRandom;
 
 import java.util.*;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Flat Monte Carlo refinement on top of the normal heuristic AI.
@@ -112,8 +118,29 @@ public final class FlatMonteCarloPicker {
     /** Decks full of cheap creatures and burn hold up less, they would rather spend the mana. */
     private static final double AGGRO_HOLD_FACTOR = 0.5;
 
-    /** Why the last rollout that returned null did so, for the statistics (only read right after such a rollout). */
-    private static volatile String lastRolloutProblem = "?";
+    /**
+     * moxgate 0263: what one rollout reports besides its value, kept per thread (a rollout's tail may run on a worker): why it
+     * returned null (for the statistics), the value at the end of the AI's own turn, and where the time went.
+     */
+    private static final class Note {
+        String problem = "?";
+        Long own;
+        long copyNanos;
+        long opponentNanos;
+
+        void reset() {
+            problem = "?";
+            own = null;
+            copyNanos = 0;
+            opponentNanos = 0;
+        }
+    }
+
+    private static final ThreadLocal<Note> NOTE = ThreadLocal.withInitial(Note::new);
+
+    private static Note note() {
+        return NOTE.get();
+    }
     /**
      * When a playout must give up: twice the decision's budget, the same as the hard deadline. The soft and hard deadlines are only checked
      * between rollouts, and a rollout is a series of heuristic decisions of its own, so one slow position could
@@ -266,9 +293,6 @@ public final class FlatMonteCarloPicker {
     }
 
     /** What the rollout being run measured, for the observer (game thread only, read right after the rollout). */
-    private static Long rolloutOwnValue;
-    private static long rolloutCopyNanos;
-    private static long rolloutOpponentNanos;
 
     /** moxgate 0159: how many leaves a learned evaluator scored, and how many times it failed (kept the heuristic). */
     private static final java.util.concurrent.atomic.AtomicLong LEAF_CALLS = new java.util.concurrent.atomic.AtomicLong();
@@ -326,6 +350,12 @@ public final class FlatMonteCarloPicker {
         public int firstRoundPruneMargin = 0;
         /** moxgate 0261: stop after round 1 when every line still racing repeated its round-0 value exactly. */
         public boolean stopWhenRepeated = false;
+        /**
+         * moxgate 0263 (cheap search): threads for a main-phase search's rollouts. Above 1 the tail of each rollout (playout,
+         * combat, evaluation, look-ahead turn) runs on a worker while the game thread copies the game for the next line; the
+         * samples are exactly the sequential ones, only the wall time changes. A deployment choice, so maximized keeps it.
+         */
+        public int rolloutThreads = 1;
         /** Value held-up cards by what they do (counter, removal, trick, flash creature) instead of mana cost alone. */
         public boolean categoryHold = true;
         /** Long hands get longer playouts even when they do not look like a combo hand. */
@@ -417,6 +447,7 @@ public final class FlatMonteCarloPicker {
             cfg.opponentLookaheadPercent = intProp(ai, AiProps.FLAT_MC_OPPONENT_LOOKAHEAD, 0, 100);
             cfg.firstRoundPruneMargin = intProp(ai, AiProps.FLAT_MC_FIRST_ROUND_PRUNE, 0, 100000);
             cfg.stopWhenRepeated = ai.getBoolProperty(AiProps.FLAT_MC_STOP_REPEATED);
+            cfg.rolloutThreads = intProp(ai, AiProps.FLAT_MC_THREADS, 1, 16);
             cfg.plan = ai.deckPlan(player);
             cfg.riskWeightPercent = cfg.riskWeightPercent * cfg.plan.riskPercent / 100;
             cfg.landChoice = ai.getBoolProperty(AiProps.FLAT_MC_LAND_CHOICE);
@@ -582,6 +613,11 @@ public final class FlatMonteCarloPicker {
         final boolean extra;
         /** For an attack decision: the attackers and what each attacks; empty means no attack. Null for plays. */
         final Map<Card, GameEntity> attackers;
+        /**
+         * moxgate 0263: the line's own bonus terms, worked out on the game thread before a rollout's tail goes to a worker
+         * (they read the live play); null = work them out where they are needed, as the sequential search does.
+         */
+        volatile Long pinnedBonus;
 
         Candidate(final Map<Card, GameEntity> attackers) {
             this.sa = null;
@@ -760,6 +796,9 @@ public final class FlatMonteCarloPicker {
         int prunedCount = 0;
         long maxRolloutNanos = 0;
         boolean tooSlow = false;
+        final boolean split = splitsRollouts(mode, cfg);
+        ExecutorService pool = null;   // moxgate 0263: made at the first tail that goes to a worker, ended with the decision
+        try {
 
         rounds:
         for (int r = 0; r < maxRounds; r++) {
@@ -783,60 +822,104 @@ public final class FlatMonteCarloPicker {
                     break;
                 }
             }
-            for (int c = 0; c < active; c++) {
-                if (invalid[c] || pruned[c]) {
-                    continue;
-                }
-                AITimeoutTracker.check();
-                if (rollouts > 0) {
-                    // The second candidate is what makes a comparison possible at all, so it may use the hard limit.
-                    final long limit = r == 0 && c == 1 || r == 1 ? hardDeadline : softDeadline;
-                    if (System.nanoTime() + maxRolloutNanos > limit) {
+            // moxgate 0263: rollouts made this round and not yet counted. With one thread each is counted as soon as it is made;
+            // with more, the tails run on workers and everything is counted at the end of the round, in candidate order, so
+            // the search sees the same samples in the same order either way.
+            final List<Pending> pending = new ArrayList<>();
+            boolean stop = false;
+            for (int c = 0; c <= active; c++) {
+                if (c < active) {
+                    if (invalid[c] || pruned[c]) {
+                        continue;
+                    }
+                    AITimeoutTracker.check();
+                    if (rollouts + pending.size() > 0) {
+                        // The second candidate is what makes a comparison possible at all, so it may use the hard limit.
+                        final long limit = r == 0 && c == 1 || r == 1 ? hardDeadline : softDeadline;
+                        // with tails in flight, this one only starts when a worker is free
+                        final int queued = split ? pending.size() / cfg.rolloutThreads : 0;
+                        if (System.nanoTime() + maxRolloutNanos * (1 + queued) > limit) {
+                            tooSlow = r == 0 && c < 2;
+                            stop = true;
+                        }
+                    }
+                    if (!stop && lowMemory()) {
                         tooSlow = r == 0 && c < 2;
-                        break rounds;
+                        stop = true;
+                    }
+                    if (!stop) {
+                        final long t0 = System.nanoTime();
+                        final Candidate cand = cands.get(c);
+                        final boolean stillWanted = cand.isHold() || cand.extra || revalidate == null || revalidate.test(cand.sa);
+                        final boolean aimed = stillWanted && (cand.target == null || applyTarget(cand.sa, cand.target));
+                        final boolean deferred = split && (rollouts > 0 || !pending.isEmpty());
+                        if (deferred && aimed) {
+                            if (pool == null) {
+                                pool = rolloutPool(cfg.rolloutThreads);
+                            }
+                            final Prepared prep = prepareMain(player, cand, seed, rcfg);
+                            final Long rolloutDeadline = ROLLOUT_DEADLINE.get();
+                            final long left = AITimeoutTracker.remainingNanos();
+                            final long aiDeadline = System.nanoTime() + (left == Long.MAX_VALUE ? MAX_BUDGET_NANOS : left);
+                            pending.add(new Pending(c, stillWanted, true, System.nanoTime() - t0, null,
+                                    pool.submit(() -> finishMain(prep, rcfg, playoutPlays, rolloutDeadline, aiDeadline))));
+                        } else {
+                            note().reset();
+                            final Long value = !aimed ? null : rollout(player, cand, seed, rcfg, playoutPlays, mode);
+                            pending.add(new Pending(c, stillWanted, aimed, System.nanoTime() - t0, new Outcome(value, note(), 0), null));
+                        }
+                        if (deferred) {
+                            continue;
+                        }
                     }
                 }
-                if (lowMemory()) {
-                    tooSlow = r == 0 && c < 2;
-                    break rounds;
-                }
-                final long t0 = System.nanoTime();
-                final Candidate cand = cands.get(c);
-                final boolean stillWanted = cand.isHold() || cand.extra || revalidate == null || revalidate.test(cand.sa);
-                final boolean aimed = stillWanted && (cand.target == null || applyTarget(cand.sa, cand.target));
-                rolloutOwnValue = null;
-                rolloutCopyNanos = 0;
-                rolloutOpponentNanos = 0;
-                final Long value = !aimed ? null : rollout(player, cand, seed, rcfg, playoutPlays, mode);
-                maxRolloutNanos = Math.max(maxRolloutNanos, System.nanoTime() - t0);
-                if (cfg.observer != null) {
+                for (int i = 0; i < pending.size(); i++) {
+                    final Pending pd = pending.get(i);
+                    final Outcome o;
                     try {
-                        cfg.observer.rollout(r, c, value == null ? null : rolloutOwnValue, value, System.nanoTime() - t0,
-                                rolloutCopyNanos, rolloutOpponentNanos);
-                    } catch (final RuntimeException e) {
-                        OBSERVER_FAILURES.incrementAndGet();
+                        o = pd.await();
+                    } catch (final RuntimeException | Error e) {
+                        cancelFrom(pending, i + 1);
+                        throw e;
+                    }
+                    final int pc = pd.c;
+                    final Candidate cand = cands.get(pc);
+                    final Long value = o.value;
+                    final long took = pd.nanos + o.nanos;
+                    maxRolloutNanos = Math.max(maxRolloutNanos, took);
+                    if (cfg.observer != null) {
+                        try {
+                            cfg.observer.rollout(r, pc, value == null ? null : o.own, value, took, o.copyNanos, o.opponentNanos);
+                        } catch (final RuntimeException e) {
+                            OBSERVER_FAILURES.incrementAndGet();
+                        }
+                    }
+                    rollouts++;
+                    if (rollouts == 1 && value != null && cfg.scaleToDevice) {
+                        limitN = Math.min(limitN, affordableLines(softDeadline - System.nanoTime(), maxRolloutNanos,
+                                cfg.rolloutsPerCandidate, n));
+                    }
+                    if (value == null) {
+                        invalid[pc] = true;
+                        FlatMonteCarloStats.noteUnsimulatable(cand.label() + (!pd.stillWanted ? " [revalidate]" : !pd.aimed ? " [target]" : " [" + o.problem + "]"));
+                    } else {
+                        sum[pc] += value;
+                        vals[pc][count[pc]] = value;
+                        count[pc]++;
+                        if (value == WIN_VALUE && !cand.isHold()) {
+                            // This line wins the game outright: nothing needs comparing, and waiting only wastes time.
+                            cancelFrom(pending, i + 1);
+                            return observed(cfg, new Result(cand.sa, false, true, Math.max(evaluated, pc + 1), rollouts,
+                                    System.nanoTime() - start, "wins", prunedCount, cand.target), pc);
+                        }
+                    }
+                    if (r == 0) {
+                        evaluated = pc + 1;
                     }
                 }
-                rollouts++;
-                if (rollouts == 1 && value != null && cfg.scaleToDevice) {
-                    limitN = Math.min(limitN, affordableLines(softDeadline - System.nanoTime(), maxRolloutNanos,
-                            cfg.rolloutsPerCandidate, n));
-                }
-                if (value == null) {
-                    invalid[c] = true;
-                    FlatMonteCarloStats.noteUnsimulatable(cand.label() + (!stillWanted ? " [revalidate]" : !aimed ? " [target]" : " [" + lastRolloutProblem + "]"));
-                } else {
-                    sum[c] += value;
-                    vals[c][count[c]] = value;
-                    count[c]++;
-                    if (value == WIN_VALUE && !cand.isHold()) {
-                        // This line wins the game outright: nothing needs comparing, and waiting only wastes time.
-                        return observed(cfg, new Result(cand.sa, false, true, Math.max(evaluated, c + 1), rollouts,
-                                System.nanoTime() - start, "wins", prunedCount, cand.target), c);
-                    }
-                }
-                if (r == 0) {
-                    evaluated = c + 1;
+                pending.clear();
+                if (stop) {
+                    break rounds;
                 }
             }
             if (cfg.pruning && r >= 1) {
@@ -945,6 +1028,14 @@ public final class FlatMonteCarloPicker {
         final Result decided = new Result(chosen.sa, chosen.isHold(), true, evaluated, rollouts, elapsed, reason, prunedCount, chosen.target);
         decided.attackers = chosen.attackers;
         return observed(cfg, decided, best);
+        } finally {
+            if (pool != null) {
+                pool.shutdownNow();
+            }
+            for (final Candidate cand : cands) {
+                cand.pinnedBonus = null;
+            }
+        }
     }
 
     /** Tells the observer (if any) how a searched decision ended; returns {@code result}. */
@@ -1932,10 +2023,19 @@ public final class FlatMonteCarloPicker {
         // moxgate 0262: the seeded random is this thread's own; other games in the JVM keep drawing from theirs
         final Random savedRandom = MyRandom.setThreadRandom(new Random(seed));
         try {
+            return guarded(() -> rolloutBody(player, cand, seed, cfg, playoutPlays, mode));
+        } finally {
+            MyRandom.setThreadRandom(savedRandom);
+        }
+    }
+
+    private static Long rolloutBody(final Player player, final Candidate cand, final long seed, final Config cfg,
+                                    final int playoutPlays, final Mode mode) {
+        {
 
             final long copyStart = System.nanoTime();
             final GameSimulator sim = GameSimulator.forRollout(player.getGame(), player, mode == Mode.RESPOND || mode == Mode.BLOCKED);
-            rolloutCopyNanos = System.nanoTime() - copyStart;
+            note().copyNanos = System.nanoTime() - copyStart;
             final Game simGame = sim.getSimulatedGameState();
             final Player simAi = sim.getSimulatedAiPlayer();
             simGame.AI_TIMEOUT = Math.min(simGame.AI_TIMEOUT, ROLLOUT_AI_TIMEOUT_SECONDS);
@@ -1962,35 +2062,25 @@ public final class FlatMonteCarloPicker {
                     break;
             }
             if (mode != Mode.MAIN) {
-                rolloutOwnValue = value; // only a main phase rollout plays the opponent's turn on
+                note().own = value; // only a main phase rollout plays the opponent's turn on
             }
             return value;
-        } catch (final AITimeoutTracker.Expired e) {
-            throw e;
-        } catch (final RolloutTooSlow e) {
-            lastRolloutProblem = "slow";
-            return null;
-        } catch (final RuntimeException e) {
-            reportFailure(e);
-            lastRolloutProblem = "error";
-            return null;
-        } catch (final StackOverflowError | OutOfMemoryError e) {
-            // A runaway copy must not kill the real game either (Android has small heaps).
-            reportFailure(new RuntimeException(e));
-            lastRolloutProblem = "error";
-            return null;
-        } finally {
-            MyRandom.setThreadRandom(savedRandom);
         }
     }
 
     private static Long rolloutMain(final GameSimulator sim, final Game simGame, final Player simAi, final Candidate cand,
                                     final Config cfg, final int playoutPlays) {
+        if (!cand.isHold() && !sim.applySpellAbility(cand.sa)) {
+            note().problem = "apply";
+            return null;
+        }
+        return rolloutMainTail(simGame, simAi, cand, cfg, playoutPlays);
+    }
+
+    /** moxgate 0263: a main-phase rollout after the line was applied; reads only the copy, so it may run on a worker. */
+    private static Long rolloutMainTail(final Game simGame, final Player simAi, final Candidate cand, final Config cfg,
+                                        final int playoutPlays) {
         if (!cand.isHold()) {
-            if (!sim.applySpellAbility(cand.sa)) {
-                lastRolloutProblem = "apply";
-                return null;
-            }
             playOut(simGame, simAi, playoutPlays);
         }
 
@@ -2004,7 +2094,7 @@ public final class FlatMonteCarloPicker {
             }
         }
         final Long own = valueAtSecondMain(simGame, simAi, cand, cfg, true);
-        rolloutOwnValue = own;
+        note().own = own;
         if (cfg.opponentLookaheadPercent <= 0 || own == null || own == WIN_VALUE || own == LOSS_VALUE) {
             return own;
         }
@@ -2012,7 +2102,7 @@ public final class FlatMonteCarloPicker {
         try {
             return withOpponentTurn(simGame, simAi, cand, cfg, playoutPlays, own);
         } finally {
-            rolloutOpponentNanos = System.nanoTime() - opponentStart;
+            note().opponentNanos = System.nanoTime() - opponentStart;
         }
     }
 
@@ -2148,7 +2238,7 @@ public final class FlatMonteCarloPicker {
         final forge.game.combat.Combat simCombat = ph.getCombat();
         if (simCombat == null || !ph.is(PhaseType.COMBAT_DECLARE_ATTACKERS)
                 || !(simAi.getController() instanceof PlayerControllerAi)) {
-            lastRolloutProblem = "no-combat";
+            note().problem = "no-combat";
             return null;
         }
         final Map<Card, GameEntity> mapped = new LinkedHashMap<>();
@@ -2156,7 +2246,7 @@ public final class FlatMonteCarloPicker {
             final Card c = sim.getGameCopier().find(e.getKey());
             final GameEntity d = sim.getGameCopier().find(e.getValue());
             if (c == null || d == null) {
-                lastRolloutProblem = "attack-map";
+                note().problem = "attack-map";
                 return null;
             }
             mapped.put(c, d);
@@ -2239,8 +2329,8 @@ public final class FlatMonteCarloPicker {
             value += holdUpBonus(simAi, cfg) + riskAdjustment(simAi, cfg);
         }
         if (cand != null && cand.sa != null) {
-            value += StrategicEvaluator.selectionBonus(cand.sa, cfg) + TutorPlan.bonus(cand.sa, cfg) + SpecialActions.bonus(cand.sa, cfg)
-                    + HandAbilities.bonus(cand.sa, cfg);
+            final Long pinned = cand.pinnedBonus;
+            value += pinned != null ? pinned : lineBonus(cand, cfg);
         }
         if (cfg.leaf != null) {
             // moxgate 0159: the learned leaf value; a failure keeps the heuristic value (the search must not die of it)
@@ -2267,7 +2357,7 @@ public final class FlatMonteCarloPicker {
         final Player simOpp = simAi.getWeakestOpponent();
         if (!cand.isHold()) {
             if (!sim.applySpellAbility(cand.sa, false)) {
-                lastRolloutProblem = "apply";
+                note().problem = "apply";
                 return null;
             }
             GameSimulator.resolveOwnTop(simGame, simAi, simOpp);
@@ -2297,7 +2387,7 @@ public final class FlatMonteCarloPicker {
         final Player simOpp = simAi.getWeakestOpponent();
         if (!cand.isHold()) {
             if (!sim.applySpellAbility(cand.sa, false)) {
-                lastRolloutProblem = "apply";
+                note().problem = "apply";
                 return null;
             }
             GameSimulator.resolveOwnTop(simGame, simAi, simOpp);
@@ -2664,14 +2754,14 @@ public final class FlatMonteCarloPicker {
                                        final Candidate cand, final Config cfg, final int playoutPlays) {
         final Player simOpp = simAi.getWeakestOpponent();
         if (!cand.isHold() && !sim.applySpellAbility(cand.sa)) {
-            lastRolloutProblem = "apply";
+            note().problem = "apply";
             return null;
         }
         final PhaseHandler ph = simGame.getPhaseHandler();
         if (!simGame.isGameOver()
                 && !ph.devAdvanceThroughTurnEnd(PhaseType.MAIN1, () -> GameSimulator.resolveStack(simGame, simOpp))
                 && !simGame.isGameOver()) {
-            lastRolloutProblem = "advance";
+            note().problem = "advance";
             return null;
         }
         if (!simGame.isGameOver() && ph.isPlayerTurn(simAi)) {
@@ -3072,6 +3162,207 @@ public final class FlatMonteCarloPicker {
             return 0; // the prediction is a refinement only
         }
         return (int) Math.round(adj * (cfg.riskWeightPercent / 100.0));
+    }
+
+    /** The terms of the value that belong to the line itself, read from the live play. */
+    private static long lineBonus(final Candidate cand, final Config cfg) {
+        return StrategicEvaluator.selectionBonus(cand.sa, cfg) + TutorPlan.bonus(cand.sa, cfg) + SpecialActions.bonus(cand.sa, cfg)
+                + HandAbilities.bonus(cand.sa, cfg);
+    }
+
+    // ------------------------------------------------------------------------------------------------ parallel rollouts (0263)
+
+    private static final AtomicLong PARALLEL_ROLLOUTS = new AtomicLong();
+
+    /** How many rollout tails have run on a worker thread in this JVM (tests). */
+    public static long parallelRollouts() {
+        return PARALLEL_ROLLOUTS.get();
+    }
+
+    /** Whether a search in this mode with this configuration plays its rollouts' tails on workers. */
+    public static boolean splitsRollouts(final Mode mode, final Config cfg) {
+        return mode == Mode.MAIN && cfg.rolloutThreads > 1 && cfg.leaf == null;
+    }
+
+    /** What a rollout reported, taken off the thread that played it. */
+    private static final class Outcome {
+        final Long value;
+        final Long own;
+        final long copyNanos;
+        final long opponentNanos;
+        final String problem;
+        /** Time spent on the worker; 0 for a rollout played whole on the game thread (its time is the pending entry's). */
+        final long nanos;
+
+        Outcome(final Long value, final Note n, final long nanos) {
+            this.value = value;
+            this.own = n.own;
+            this.copyNanos = n.copyNanos;
+            this.opponentNanos = n.opponentNanos;
+            this.problem = n.problem;
+            this.nanos = nanos;
+        }
+    }
+
+    /** A rollout of the current round, made and waiting to be counted in candidate order. */
+    private static final class Pending {
+        final int c;
+        final boolean stillWanted;
+        final boolean aimed;
+        final long nanos;
+        final Outcome done;
+        final Future<Outcome> future;
+
+        Pending(final int c, final boolean stillWanted, final boolean aimed, final long nanos, final Outcome done,
+                final Future<Outcome> future) {
+            this.c = c;
+            this.stillWanted = stillWanted;
+            this.aimed = aimed;
+            this.nanos = nanos;
+            this.done = done;
+            this.future = future;
+        }
+
+        Outcome await() {
+            if (done != null) {
+                return done;
+            }
+            try {
+                return future.get();
+            } catch (final InterruptedException e) {
+                // the game thread was interrupted (its session is ending): keep the flag for the game to see, give up the search
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("interrupted while waiting for rollouts", e);
+            } catch (final ExecutionException e) {
+                final Throwable cause = e.getCause();
+                if (cause instanceof RuntimeException re) {
+                    throw re;
+                }
+                if (cause instanceof Error err) {
+                    throw err;
+                }
+                throw new RuntimeException(cause);
+            }
+        }
+    }
+
+    private static void cancelFrom(final List<Pending> pending, final int from) {
+        for (int i = from; i < pending.size(); i++) {
+            if (pending.get(i).future != null) {
+                pending.get(i).future.cancel(true);
+            }
+        }
+    }
+
+    private static ExecutorService rolloutPool(final int threads) {
+        final AtomicInteger n = new AtomicInteger();
+        return Executors.newFixedThreadPool(threads, r -> {
+            final Thread t = new Thread(r, "flatmc-rollout-" + n.incrementAndGet());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    /** Runs a part of a rollout; what can go wrong in a copy is noted and turns into "no value", except the AI deadline. */
+    private static Long guarded(final Supplier<Long> body) {
+        try {
+            return body.get();
+        } catch (final AITimeoutTracker.Expired e) {
+            throw e;
+        } catch (final RolloutTooSlow e) {
+            note().problem = "slow";
+            return null;
+        } catch (final RuntimeException e) {
+            reportFailure(e);
+            note().problem = "error";
+            return null;
+        } catch (final StackOverflowError | OutOfMemoryError e) {
+            // A runaway copy must not kill the real game either (Android has small heaps).
+            reportFailure(new RuntimeException(e));
+            note().problem = "error";
+            return null;
+        }
+    }
+
+    /** A main-phase rollout made up to where it stops reading the live game: the copy, with the line applied. */
+    private static final class Prepared {
+        final Candidate cand;
+        GameSimulator sim;
+        Game simGame;
+        Player simAi;
+        /** The rollout's own seeded random, as the copy and the line left it: the tail draws on from here. */
+        Random random;
+        /** Already over (the line could not be applied, or the copy failed): no tail. */
+        boolean over;
+        long copyNanos;
+        String problem;
+
+        Prepared(final Candidate cand) {
+            this.cand = cand;
+        }
+    }
+
+    /** The game-thread half of a main-phase rollout: exactly what {@link #rollout} does before the line's playout. */
+    private static Prepared prepareMain(final Player player, final Candidate cand, final long seed, final Config cfg) {
+        TOTAL_ROLLOUTS.incrementAndGet();
+        final Prepared p = new Prepared(cand);
+        note().reset();
+        if (cand.sa != null) {
+            cand.pinnedBonus = lineBonus(cand, cfg);
+        }
+        final Random saved = MyRandom.setThreadRandom(new Random(seed));
+        try {
+            final Long go = guarded(() -> {
+                final long copyStart = System.nanoTime();
+                p.sim = GameSimulator.forRollout(player.getGame(), player, false);
+                note().copyNanos = System.nanoTime() - copyStart;
+                p.simGame = p.sim.getSimulatedGameState();
+                p.simAi = p.sim.getSimulatedAiPlayer();
+                p.simGame.AI_TIMEOUT = Math.min(p.simGame.AI_TIMEOUT, ROLLOUT_AI_TIMEOUT_SECONDS);
+                if (!cfg.omniscient) {
+                    HiddenInfoShuffler.shuffle(p.simGame, p.sim.getGameCopier(), player, new Random(seed ^ HIDDEN_INFO_SALT));
+                }
+                if (!cand.isHold() && !p.sim.applySpellAbility(cand.sa)) {
+                    note().problem = "apply";
+                    return null;
+                }
+                return 0L;
+            });
+            p.over = go == null;
+        } finally {
+            p.random = MyRandom.getRandom();
+            MyRandom.setThreadRandom(saved);
+        }
+        p.copyNanos = note().copyNanos;
+        p.problem = note().problem;
+        return p;
+    }
+
+    /** The worker half: the rollout's tail on the copy, with the rollout's random and the decision's deadlines. */
+    private static Outcome finishMain(final Prepared p, final Config cfg, final int playoutPlays, final Long rolloutDeadline,
+                                      final long aiDeadline) {
+        final long t0 = System.nanoTime();
+        final Note n = note();
+        n.reset();
+        n.copyNanos = p.copyNanos;
+        n.problem = p.problem;
+        if (p.over) {
+            return new Outcome(null, n, System.nanoTime() - t0);
+        }
+        PARALLEL_ROLLOUTS.incrementAndGet();
+        final Random saved = MyRandom.setThreadRandom(p.random);
+        if (rolloutDeadline != null) {
+            ROLLOUT_DEADLINE.set(rolloutDeadline);
+        }
+        final Object token = AITimeoutTracker.arm(aiDeadline, true);   // a cancelled tail stops at its next check
+        try {
+            final Long v = guarded(() -> rolloutMainTail(p.simGame, p.simAi, p.cand, cfg, playoutPlays));
+            return new Outcome(v, note(), System.nanoTime() - t0);
+        } finally {
+            AITimeoutTracker.disarm(token);
+            ROLLOUT_DEADLINE.remove();
+            MyRandom.setThreadRandom(saved);
+        }
     }
 
     private static void reportFailure(final RuntimeException e) {
