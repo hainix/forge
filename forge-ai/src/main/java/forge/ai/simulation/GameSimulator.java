@@ -111,7 +111,17 @@ public class GameSimulator {
      * the same rules whether the real opponent is a human or an AI, which is what its budgets are tuned for.
      */
     public static GameSimulator forRollout(final Game origGame, final Player origAiPlayer, final boolean copyStack) {
+        return forRollout(origGame, origAiPlayer, copyStack, false);
+    }
+
+    /**
+     * As {@link #forRollout(Game, Player, boolean)}; moxgate 0264: the copy is marked as a rollout copy for its epoch (no shadow
+     * fingerprints), and with {@code skipStatic} it skips the whole-board static passes its epoch proves redundant.
+     */
+    public static GameSimulator forRollout(final Game origGame, final Player origAiPlayer, final boolean copyStack,
+                                           final boolean skipStatic) {
         final GameSimulator sim = new GameSimulator(origGame, origAiPlayer, copyStack);
+        sim.getSimulatedGameState().epoch().markRolloutCopy(skipStatic);
         playByHeuristics(sim.getSimulatedGameState());
         return sim;
     }

@@ -70,6 +70,8 @@ public final class GameEpoch {
     public static final AtomicLong WOULD_SKIP = new AtomicLong();
     public static final AtomicLong RAN = new AtomicLong();
     public static final AtomicLong SKIPPED = new AtomicLong();
+    /** moxgate 0264: passes skipped in AI rollout copies (kept apart from {@link #SKIPPED}, which is about real games). */
+    public static final AtomicLong ROLLOUT_SKIPPED = new AtomicLong();
     public static final AtomicLong SHADOW_CHECKS = new AtomicLong();
     public static final AtomicLong DRIFT = new AtomicLong();
     public static final AtomicLong GAMES_DISABLED = new AtomicLong();
@@ -88,6 +90,7 @@ public final class GameEpoch {
         WOULD_SKIP.set(0);
         RAN.set(0);
         SKIPPED.set(0);
+        ROLLOUT_SKIPPED.set(0);
         SHADOW_CHECKS.set(0);
         DRIFT.set(0);
         GAMES_DISABLED.set(0);
@@ -115,6 +118,8 @@ public final class GameEpoch {
     /** Per-game test override: null = decide by skipPct and the game id. */
     private volatile Boolean skipOverride;
     private volatile boolean driftDisabled;
+    /** moxgate 0264: this game is a copy the AI plays a rollout in (thrown away afterwards). */
+    private volatile boolean rolloutCopy;
 
     // observeAll bookkeeping
     private EpochShadow obsFingerprint;
@@ -198,6 +203,29 @@ public final class GameEpoch {
         cat.set(category, e);
     }
 
+    /**
+     * moxgate 0264 (cheap search): marks this game as an AI rollout copy. A copy never takes shadow fingerprints (they measure the
+     * epoch for the real game, and cost about a fifth of the static-pass time); with {@code skip} it also skips the whole-board passes
+     * the epoch proves redundant, whatever skipPct says. A rollout is an estimate thrown away afterwards, so an undetected drift there
+     * can only blur one sample, never change the real game.
+     */
+    public void markRolloutCopy(final boolean skip) {
+        rolloutCopy = true;
+        exitFingerprint = null;
+        if (skip) {
+            skipOverride = Boolean.TRUE;
+        }
+    }
+
+    public boolean isRolloutCopy() {
+        return rolloutCopy;
+    }
+
+    /** Whether this game's redundant whole-board passes are really skipped (not only counted). */
+    public boolean skipsRedundantPasses() {
+        return enabled && game != null && skippingEnabledForGame();
+    }
+
     /** Test seam: force skipping on or off for THIS game regardless of skipPct. */
     public void setSkipOverrideForTest(final Boolean on) {
         skipOverride = on;
@@ -256,7 +284,7 @@ public final class GameEpoch {
         }
         WOULD_SKIP.incrementAndGet();
         final int pct = shadowPct;
-        final boolean shadow = pct >= 100 || (pct > 0 && ThreadLocalRandom.current().nextInt(100) < pct);
+        final boolean shadow = !rolloutCopy && (pct >= 100 || (pct > 0 && ThreadLocalRandom.current().nextInt(100) < pct));
         if (shadow && exitFingerprint != null) {
             SHADOW_CHECKS.incrementAndGet();
             final EpochShadow now = EpochShadow.take(game);
@@ -269,7 +297,7 @@ public final class GameEpoch {
             return false;
         }
         if (skippingEnabledForGame() && !shadow) {
-            SKIPPED.incrementAndGet();
+            (rolloutCopy ? ROLLOUT_SKIPPED : SKIPPED).incrementAndGet();
             return true;
         }
         // not skipped (skipping off for this game, or a sampled decision with no fingerprint yet: this pass's exit takes one)
@@ -278,6 +306,9 @@ public final class GameEpoch {
     }
 
     private boolean shouldCaptureExit() {
+        if (rolloutCopy && !observeAll) {
+            return false; // moxgate 0264: a rollout copy is never shadow-checked, so its fingerprints would go unused
+        }
         final int pct = shadowPct;
         return observeAll || pct >= 100 || (pct > 0 && ThreadLocalRandom.current().nextInt(100) < pct);
     }

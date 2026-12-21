@@ -190,6 +190,8 @@ public enum AiProps {
     FLAT_MC_STOP_REPEATED("false"),
     /** moxgate 0263: threads for a main-phase search's rollouts (1 = all on the game thread). Same samples, less wall time. */
     FLAT_MC_THREADS("1"),
+    /** moxgate 0264: rollout copies skip the whole-board static passes their epoch proves redundant. */
+    FLAT_MC_SKIP_STATIC("false"),
     /** off, auto (read the deck) or one of aggro, burn, control, combo, ramp, midrange. */
     FLAT_MC_DECK_PLAN("auto"),
     /** Mulligan and bottom cards by the deck plan (see OpeningHand); also part of maximum strength. */

@@ -356,6 +356,11 @@ public final class FlatMonteCarloPicker {
          * samples are exactly the sequential ones, only the wall time changes. A deployment choice, so maximized keeps it.
          */
         public int rolloutThreads = 1;
+        /**
+         * moxgate 0264 (cheap search): rollout copies skip the whole-board static passes their epoch proves redundant (about 60%
+         * of them). A speed setting, so maximized keeps it.
+         */
+        public boolean skipStaticInRollouts = false;
         /** Value held-up cards by what they do (counter, removal, trick, flash creature) instead of mana cost alone. */
         public boolean categoryHold = true;
         /** Long hands get longer playouts even when they do not look like a combo hand. */
@@ -448,6 +453,7 @@ public final class FlatMonteCarloPicker {
             cfg.firstRoundPruneMargin = intProp(ai, AiProps.FLAT_MC_FIRST_ROUND_PRUNE, 0, 100000);
             cfg.stopWhenRepeated = ai.getBoolProperty(AiProps.FLAT_MC_STOP_REPEATED);
             cfg.rolloutThreads = intProp(ai, AiProps.FLAT_MC_THREADS, 1, 16);
+            cfg.skipStaticInRollouts = ai.getBoolProperty(AiProps.FLAT_MC_SKIP_STATIC);
             cfg.plan = ai.deckPlan(player);
             cfg.riskWeightPercent = cfg.riskWeightPercent * cfg.plan.riskPercent / 100;
             cfg.landChoice = ai.getBoolProperty(AiProps.FLAT_MC_LAND_CHOICE);
@@ -2038,7 +2044,8 @@ public final class FlatMonteCarloPicker {
         {
 
             final long copyStart = System.nanoTime();
-            final GameSimulator sim = GameSimulator.forRollout(player.getGame(), player, mode == Mode.RESPOND || mode == Mode.BLOCKED);
+            final GameSimulator sim = GameSimulator.forRollout(player.getGame(), player, mode == Mode.RESPOND || mode == Mode.BLOCKED,
+                    cfg.skipStaticInRollouts);
             note().copyNanos = System.nanoTime() - copyStart;
             final Game simGame = sim.getSimulatedGameState();
             final Player simAi = sim.getSimulatedAiPlayer();
@@ -3377,7 +3384,7 @@ public final class FlatMonteCarloPicker {
                     p.bonus = lineBonus(cand, cfg);
                 }
                 final long copyStart = System.nanoTime();
-                p.sim = GameSimulator.forRollout(player.getGame(), player, false);
+                p.sim = GameSimulator.forRollout(player.getGame(), player, false, cfg.skipStaticInRollouts);
                 note().copyNanos = System.nanoTime() - copyStart;
                 p.simGame = p.sim.getSimulatedGameState();
                 p.simAi = p.sim.getSimulatedAiPlayer();
