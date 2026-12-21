@@ -3077,9 +3077,12 @@ public class AiController {
                 AITimeoutTracker.disarm(evalLimit); // matters as soon as this runs on a pooled thread
             }
         });
+        // moxgate 0262 (flatmc-thread-state): inside a search's rollout the eval draws from the rollout's seeded random,
+        // handed over explicitly (the override is not inherited by new threads)
+        final Runnable eval = MyRandom.carry(future);
         Thread t = new Thread(() -> {
             try {
-                future.run();
+                eval.run();
             } finally {
                 untrackEvalThread(Thread.currentThread());
             }

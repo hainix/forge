@@ -146,9 +146,10 @@ public final class FlatMonteCarloPicker {
      * between rollouts, and a rollout is a series of heuristic decisions of its own, so one slow position could
      * otherwise take several times the budget (5 s were seen with the 2.5 s desktop budget).
      */
-    // moxgate 0262 (flatmc-thread-state): per searching thread (and the eval threads it starts), never JVM-wide: two games
-    // searching at once used to cut, or unbound, each other's playouts
-    private static final InheritableThreadLocal<Long> ROLLOUT_DEADLINE = new InheritableThreadLocal<>();
+    // moxgate 0262 (flatmc-thread-state): per searching thread, never JVM-wide: two games searching at once used to cut, or
+    // unbound, each other's playouts. Only read on the searching thread (playOut, playOutResponding), so not inherited:
+    // a pool thread first started inside a search would keep a stale deadline.
+    private static final ThreadLocal<Long> ROLLOUT_DEADLINE = new ThreadLocal<>();
     private static final int ROLLOUT_DEADLINE_FACTOR = 2;
     /** Decisions slower than this are written down in the statistics, with where the time went. */
     private static final long SLOW_DECISION_NANOS = TimeUnit.MILLISECONDS.toNanos(2500);

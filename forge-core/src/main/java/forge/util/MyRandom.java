@@ -119,9 +119,10 @@ public class MyRandom {
     }
 
     /**
-     * moxgate 0262 (flatmc-thread-state): a random for this thread only (and the threads it starts while it is set, such as
-     * the stock AI's eval thread), so that a search's seeded rollouts never swap the random every other game in the JVM
-     * draws from. {@code null} clears it. Draws through it are counted like any other.
+     * moxgate 0262 (flatmc-thread-state): a random for this thread only, so that a search's seeded rollouts never swap the
+     * random every other game in the JVM draws from. Not inherited: a pool thread first started while it is set would keep it
+     * for every later game it served. A task that must draw from it on another thread (the stock AI's eval thread) is
+     * handed over with {@link #carry(Runnable)}. {@code null} clears it. Draws through it are counted like any other.
      *
      * @return the previous override of this thread (null when there was none), to restore it with
      */
@@ -135,7 +136,26 @@ public class MyRandom {
         return previous;
     }
 
-    private static final InheritableThreadLocal<Random> THREAD_RANDOM = new InheritableThreadLocal<>();
+    private static final ThreadLocal<Random> THREAD_RANDOM = new ThreadLocal<>();
+
+    /**
+     * moxgate 0262: {@code task}, set to run on another thread with this thread's random override, and that thread's own
+     * override back afterwards. With no override here it is {@code task} itself.
+     */
+    public static Runnable carry(final Runnable task) {
+        final Random mine = THREAD_RANDOM.get();
+        if (mine == null) {
+            return task;
+        }
+        return () -> {
+            final Random theirs = setThreadRandom(mine);
+            try {
+                task.run();
+            } finally {
+                setThreadRandom(theirs);
+            }
+        };
+    }
 
     /**
      * Sets the random provider. Used for deterministic simulation.
