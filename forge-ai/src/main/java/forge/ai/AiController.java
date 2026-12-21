@@ -143,6 +143,8 @@ public class AiController {
     private Integer flatMcDeep;
     /** moxgate 0162: flat Monte Carlo rollouts keep the true hidden cards (no re-deal), see {@link FlatMonteCarloPicker.Config#omniscient}. */
     private boolean flatMcOmniscient;
+    /** Cheap search: research observer handed to every flat Monte Carlo search of this player, null = none. */
+    private FlatMonteCarloPicker.SearchObserver flatMcObserver;
 
     /**
      * Casts and activations that could not be put on the stack this turn (illegal targets), by card and ability, to
@@ -2422,6 +2424,7 @@ public class AiController {
         cfg.leaf = flatMcLeaf; // moxgate 0159
         cfg.proposer = flatMcProposer; // moxgate 0160
         cfg.omniscient = flatMcOmniscient; // moxgate 0162
+        cfg.observer = flatMcObserver; // cheap search
         if (flatMcDeep != null) {
             // moxgate 0161: offline labelling: maximum strength with a fixed sample count per line and no limits. No slow-trip
             // shrink and no per-turn budget either: there is no clock to be too slow for.
@@ -2653,6 +2656,15 @@ public class AiController {
      */
     public void setFlatMonteCarloOmniscient(final boolean omniscient) {
         flatMcOmniscient = omniscient;
+    }
+
+    /** Cheap search: an observer of this player's searches (research instrument, see FlatMonteCarloPicker.SearchObserver); null = none. */
+    public void setFlatMonteCarloObserver(final FlatMonteCarloPicker.SearchObserver observer) {
+        flatMcObserver = observer;
+    }
+
+    public FlatMonteCarloPicker.SearchObserver getFlatMonteCarloObserver() {
+        return flatMcObserver;
     }
 
     /** moxgate 0162: whether this player's rollouts see the hidden cards, see {@link #setFlatMonteCarloOmniscient}. */

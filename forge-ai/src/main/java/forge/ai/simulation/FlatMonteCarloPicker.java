@@ -236,6 +236,37 @@ public final class FlatMonteCarloPicker {
         }
     }
 
+    /**
+     * Cheap search (flatmc-search-observer): a research instrument that sees the search work, so the decision a cheaper search
+     * would have made can be replayed offline on the same samples. Called on the game thread; it must not change the game. A
+     * failing observer is ignored (counted), never allowed to change or break the search.
+     */
+    public interface SearchObserver {
+        /** A searched decision's candidates in order (index 0 = the heuristics' line), which are hold / discovered, and the bonus. */
+        void decisionStart(Player ai, Mode mode, List<String> labels, boolean[] hold, boolean[] extra, int heuristicBonus);
+
+        /**
+         * One rollout. {@code ownValue}: the value at the end of the AI's own turn, which is what the search uses without the
+         * opponent-turn look-ahead (null when the line could not be valued); {@code value}: what the search used (null = invalid).
+         * Nanos: the whole rollout, its game copy, and the opponent's turn of the look-ahead (0 when none was played).
+         */
+        void rollout(int round, int candidate, Long ownValue, Long value, long nanos, long copyNanos, long opponentNanos);
+
+        /** The decision, with the index of the chosen candidate when rollouts decided it, else -1. */
+        void decisionEnd(Result result, int chosenIndex);
+    }
+
+    private static final java.util.concurrent.atomic.AtomicLong OBSERVER_FAILURES = new java.util.concurrent.atomic.AtomicLong();
+
+    public static long getObserverFailures() {
+        return OBSERVER_FAILURES.get();
+    }
+
+    /** What the rollout being run measured, for the observer (game thread only, read right after the rollout). */
+    private static Long rolloutOwnValue;
+    private static long rolloutCopyNanos;
+    private static long rolloutOpponentNanos;
+
     /** moxgate 0159: how many leaves a learned evaluator scored, and how many times it failed (kept the heuristic). */
     private static final java.util.concurrent.atomic.AtomicLong LEAF_CALLS = new java.util.concurrent.atomic.AtomicLong();
     private static final java.util.concurrent.atomic.AtomicLong LEAF_FAILURES = new java.util.concurrent.atomic.AtomicLong();
@@ -335,6 +366,8 @@ public final class FlatMonteCarloPicker {
         public LeafEvaluator leaf;
         /** moxgate 0160: a learned policy that proposes candidates the heuristics may not have, null = none. */
         public Proposer proposer;
+        /** Cheap search: sees every searched decision and rollout (research instrument), null = none. */
+        public SearchObserver observer;
         /** moxgate 0160: the proposer prefers passing: compare holding even where the heuristics would not. */
         public boolean proposedPass;
         /**
@@ -694,6 +727,21 @@ public final class FlatMonteCarloPicker {
         final boolean[] invalid = new boolean[n];
         final boolean[] pruned = new boolean[n];
         final long[][] vals = new long[n][maxRounds];
+        if (cfg.observer != null) {
+            final List<String> labels = new ArrayList<>(n);
+            final boolean[] holds = new boolean[n];
+            final boolean[] extraFlags = new boolean[n];
+            for (int c = 0; c < n; c++) {
+                labels.add(cands.get(c).toString());
+                holds[c] = cands.get(c).isHold();
+                extraFlags[c] = cands.get(c).extra;
+            }
+            try {
+                cfg.observer.decisionStart(player, mode, labels, holds, extraFlags, bonus0);
+            } catch (final RuntimeException e) {
+                OBSERVER_FAILURES.incrementAndGet();
+            }
+        }
         int limitN = n; // how many lines this device can afford to compare, found out by timing the first rollout
         int evaluated = 0;
         int rollouts = 0;
@@ -741,8 +789,19 @@ public final class FlatMonteCarloPicker {
                 final Candidate cand = cands.get(c);
                 final boolean stillWanted = cand.isHold() || cand.extra || revalidate == null || revalidate.test(cand.sa);
                 final boolean aimed = stillWanted && (cand.target == null || applyTarget(cand.sa, cand.target));
+                rolloutOwnValue = null;
+                rolloutCopyNanos = 0;
+                rolloutOpponentNanos = 0;
                 final Long value = !aimed ? null : rollout(player, cand, seed, rcfg, playoutPlays, mode);
                 maxRolloutNanos = Math.max(maxRolloutNanos, System.nanoTime() - t0);
+                if (cfg.observer != null) {
+                    try {
+                        cfg.observer.rollout(r, c, value == null ? null : rolloutOwnValue, value, System.nanoTime() - t0,
+                                rolloutCopyNanos, rolloutOpponentNanos);
+                    } catch (final RuntimeException e) {
+                        OBSERVER_FAILURES.incrementAndGet();
+                    }
+                }
                 rollouts++;
                 if (rollouts == 1 && value != null && cfg.scaleToDevice) {
                     limitN = Math.min(limitN, affordableLines(softDeadline - System.nanoTime(), maxRolloutNanos,
@@ -757,8 +816,8 @@ public final class FlatMonteCarloPicker {
                     count[c]++;
                     if (value == WIN_VALUE && !cand.isHold()) {
                         // This line wins the game outright: nothing needs comparing, and waiting only wastes time.
-                        return new Result(cand.sa, false, true, Math.max(evaluated, c + 1), rollouts,
-                                System.nanoTime() - start, "wins", prunedCount, cand.target);
+                        return observed(cfg, new Result(cand.sa, false, true, Math.max(evaluated, c + 1), rollouts,
+                                System.nanoTime() - start, "wins", prunedCount, cand.target), c);
                     }
                 }
                 if (r == 0) {
@@ -777,11 +836,13 @@ public final class FlatMonteCarloPicker {
                     + (maxRolloutNanos / 1_000_000) + "ms budget=" + (budget / 1_000_000) + "ms");
         }
         if (evaluated < 2) {
-            return new Result(heuristicChoice, heuristicChoice == null, false, evaluated, rollouts, elapsed, tooSlow ? "too-slow" : "no-time", prunedCount);
+            return observed(cfg, new Result(heuristicChoice, heuristicChoice == null, false, evaluated, rollouts, elapsed,
+                    tooSlow ? "too-slow" : "no-time", prunedCount), -1);
         }
         if (invalid[0] || count[0] == 0) {
             // We cannot even simulate what the heuristics want to do, so there is nothing to compare against.
-            return new Result(heuristicChoice, heuristicChoice == null, false, evaluated, rollouts, elapsed, "heuristic-unsimulatable", prunedCount);
+            return observed(cfg, new Result(heuristicChoice, heuristicChoice == null, false, evaluated, rollouts, elapsed,
+                    "heuristic-unsimulatable", prunedCount), -1);
         }
 
         if (TRACE) {
@@ -865,7 +926,19 @@ public final class FlatMonteCarloPicker {
         }
         final Result decided = new Result(chosen.sa, chosen.isHold(), true, evaluated, rollouts, elapsed, reason, prunedCount, chosen.target);
         decided.attackers = chosen.attackers;
-        return decided;
+        return observed(cfg, decided, best);
+    }
+
+    /** Tells the observer (if any) how a searched decision ended; returns {@code result}. */
+    private static Result observed(final Config cfg, final Result result, final int chosenIndex) {
+        if (cfg.observer != null) {
+            try {
+                cfg.observer.decisionEnd(result, chosenIndex);
+            } catch (final RuntimeException e) {
+                OBSERVER_FAILURES.incrementAndGet();
+            }
+        }
+        return result;
     }
 
     /**
@@ -1782,7 +1855,9 @@ public final class FlatMonteCarloPicker {
             // MyRandom is global state; this is safe because the game thread is waiting for this AI decision.
             MyRandom.setRandom(new Random(seed));
 
+            final long copyStart = System.nanoTime();
             final GameSimulator sim = GameSimulator.forRollout(player.getGame(), player, mode == Mode.RESPOND || mode == Mode.BLOCKED);
+            rolloutCopyNanos = System.nanoTime() - copyStart;
             final Game simGame = sim.getSimulatedGameState();
             final Player simAi = sim.getSimulatedAiPlayer();
             simGame.AI_TIMEOUT = Math.min(simGame.AI_TIMEOUT, ROLLOUT_AI_TIMEOUT_SECONDS);
@@ -1807,6 +1882,9 @@ public final class FlatMonteCarloPicker {
                 default:
                     value = rolloutMain(sim, simGame, simAi, cand, cfg, playoutPlays);
                     break;
+            }
+            if (mode != Mode.MAIN) {
+                rolloutOwnValue = value; // only a main phase rollout plays the opponent's turn on
             }
             return value;
         } catch (final AITimeoutTracker.Expired e) {
@@ -1848,10 +1926,16 @@ public final class FlatMonteCarloPicker {
             }
         }
         final Long own = valueAtSecondMain(simGame, simAi, cand, cfg, true);
+        rolloutOwnValue = own;
         if (cfg.opponentLookaheadPercent <= 0 || own == null || own == WIN_VALUE || own == LOSS_VALUE) {
             return own;
         }
-        return withOpponentTurn(simGame, simAi, cand, cfg, playoutPlays, own);
+        final long opponentStart = System.nanoTime();
+        try {
+            return withOpponentTurn(simGame, simAi, cand, cfg, playoutPlays, own);
+        } finally {
+            rolloutOpponentNanos = System.nanoTime() - opponentStart;
+        }
     }
 
     // ------------------------------------------------------------------------------------------------ attacks
