@@ -181,6 +181,13 @@ public enum AiProps {
     /** Compare attack sets with rollouts (the opponent blocks in the copy) instead of taking the heuristic attack. */
     FLAT_MC_ATTACK("false"),
     FLAT_MC_OPPONENT_LOOKAHEAD("0"),
+    /**
+     * moxgate 0261 (cheap search): after the first round, drop lines more than this many evaluator points behind the leader
+     * (heuristic bonus counted). 0 = off. Meant for omniscient search, where one sample is usually exact.
+     */
+    FLAT_MC_FIRST_ROUND_PRUNE("0"),
+    /** moxgate 0261: stop after round 1 when every line still racing repeated its round-0 value exactly. */
+    FLAT_MC_STOP_REPEATED("false"),
     /** off, auto (read the deck) or one of aggro, burn, control, combo, ramp, midrange. */
     FLAT_MC_DECK_PLAN("auto"),
     /** Mulligan and bottom cards by the deck plan (see OpeningHand); also part of maximum strength. */

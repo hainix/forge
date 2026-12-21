@@ -316,6 +316,13 @@ public final class FlatMonteCarloPicker {
         public boolean scaleToDevice = true;
         /** Drop lines that are clearly behind after every round, so the budget goes to the lines still in contention. */
         public boolean pruning = true;
+        /**
+         * moxgate 0261 (cheap search): after round 0, drop lines more than this many points behind the leader, heuristic bonus
+         * counted (0 = off). One sample is nearly exact when the rollouts are deterministic (omniscient search).
+         */
+        public int firstRoundPruneMargin = 0;
+        /** moxgate 0261: stop after round 1 when every line still racing repeated its round-0 value exactly. */
+        public boolean stopWhenRepeated = false;
         /** Value held-up cards by what they do (counter, removal, trick, flash creature) instead of mana cost alone. */
         public boolean categoryHold = true;
         /** Long hands get longer playouts even when they do not look like a combo hand. */
@@ -405,6 +412,8 @@ public final class FlatMonteCarloPicker {
             cfg.extraCandidates = intProp(ai, AiProps.FLAT_MC_EXTRA_CANDIDATES, 0, 8);
             cfg.broadDiscovery = ai.getBoolProperty(AiProps.FLAT_MC_BROAD_DISCOVERY);
             cfg.opponentLookaheadPercent = intProp(ai, AiProps.FLAT_MC_OPPONENT_LOOKAHEAD, 0, 100);
+            cfg.firstRoundPruneMargin = intProp(ai, AiProps.FLAT_MC_FIRST_ROUND_PRUNE, 0, 100000);
+            cfg.stopWhenRepeated = ai.getBoolProperty(AiProps.FLAT_MC_STOP_REPEATED);
             cfg.plan = ai.deckPlan(player);
             cfg.riskWeightPercent = cfg.riskWeightPercent * cfg.plan.riskPercent / 100;
             cfg.landChoice = ai.getBoolProperty(AiProps.FLAT_MC_LAND_CHOICE);
@@ -763,6 +772,9 @@ public final class FlatMonteCarloPicker {
                 if (racing < 2) {
                     break; // nothing left to compare
                 }
+                if (r == 2 && cfg.stopWhenRepeated && repeatedExactly(vals, count, invalid, pruned, evaluated)) {
+                    break; // moxgate 0261: nothing random is left in these rollouts, more rounds would repeat them
+                }
                 // Only start another round if all of it fits, so that every candidate gets the same samples.
                 if (System.nanoTime() + maxRolloutNanos * racing > (r == 1 ? hardDeadline : softDeadline)) {
                     break;
@@ -826,6 +838,9 @@ public final class FlatMonteCarloPicker {
             }
             if (cfg.pruning && r >= 1) {
                 prunedCount += pruneBehind(vals, count, invalid, pruned, evaluated, bonus0);
+            }
+            if (r == 0 && cfg.firstRoundPruneMargin > 0) {
+                prunedCount += pruneAfterFirstRound(vals, count, invalid, pruned, evaluated, bonus0, cfg.firstRoundPruneMargin);
             }
         }
 
@@ -1016,6 +1031,67 @@ public final class FlatMonteCarloPicker {
             }
         }
         return dropped;
+    }
+
+    /**
+     * moxgate 0261 (cheap search): after the first round, marks lines more than {@code margin} points behind the leader as
+     * pruned (the heuristic line counted with its bonus, as leader and as victim). Only lines with a sample that are neither
+     * invalid nor pruned take part; fewer than two of them, or a margin of 0 or less, drops nothing. The leader is never dropped.
+     *
+     * @return how many lines were pruned by this call
+     */
+    public static int pruneAfterFirstRound(final long[][] vals, final int[] count, final boolean[] invalid, final boolean[] pruned,
+                                           final int candidates, final int heuristicBonus, final int margin) {
+        if (margin <= 0) {
+            return 0;
+        }
+        int leader = -1;
+        long top = Long.MIN_VALUE;
+        int live = 0;
+        for (int c = 0; c < candidates; c++) {
+            if (invalid[c] || pruned[c] || count[c] < 1) {
+                continue;
+            }
+            live++;
+            final long v = vals[c][0] + (c == 0 ? heuristicBonus : 0);
+            if (v > top) {
+                top = v;
+                leader = c;
+            }
+        }
+        if (live < 2) {
+            return 0;
+        }
+        int dropped = 0;
+        for (int c = 0; c < candidates; c++) {
+            if (c == leader || invalid[c] || pruned[c] || count[c] < 1) {
+                continue;
+            }
+            if (top - (vals[c][0] + (c == 0 ? heuristicBonus : 0)) > margin) {
+                pruned[c] = true;
+                dropped++;
+            }
+        }
+        return dropped;
+    }
+
+    /**
+     * moxgate 0261: whether every line still racing (not invalid, not pruned) has two samples and gave the same value in both,
+     * i.e. the rollouts are deterministic and more rounds would only repeat them. Needs at least two racing lines.
+     */
+    public static boolean repeatedExactly(final long[][] vals, final int[] count, final boolean[] invalid, final boolean[] pruned,
+                                          final int candidates) {
+        int racing = 0;
+        for (int c = 0; c < candidates; c++) {
+            if (invalid[c] || pruned[c]) {
+                continue;
+            }
+            if (count[c] < 2 || vals[c][0] != vals[c][1]) {
+                return false;
+            }
+            racing++;
+        }
+        return racing >= 2;
     }
 
     /**
