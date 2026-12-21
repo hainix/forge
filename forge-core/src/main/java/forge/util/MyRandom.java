@@ -114,8 +114,28 @@ public class MyRandom {
      * @return the random
      */
     public static Random getRandom() {
-        return MyRandom.random;
+        final Random own = THREAD_RANDOM.get();
+        return own != null ? own : MyRandom.random;
     }
+
+    /**
+     * moxgate 0262 (flatmc-thread-state): a random for this thread only (and the threads it starts while it is set, such as
+     * the stock AI's eval thread), so that a search's seeded rollouts never swap the random every other game in the JVM
+     * draws from. {@code null} clears it. Draws through it are counted like any other.
+     *
+     * @return the previous override of this thread (null when there was none), to restore it with
+     */
+    public static Random setThreadRandom(final Random r) {
+        final Random previous = THREAD_RANDOM.get();
+        if (r == null) {
+            THREAD_RANDOM.remove();
+        } else {
+            THREAD_RANDOM.set(r instanceof CountingRandom ? r : new CountingRandom(r));
+        }
+        return previous;
+    }
+
+    private static final InheritableThreadLocal<Random> THREAD_RANDOM = new InheritableThreadLocal<>();
 
     /**
      * Sets the random provider. Used for deterministic simulation.
@@ -129,7 +149,7 @@ public class MyRandom {
         int[] groups = new int[numGroups];
 
         for (int i = 0; i < value; i++) {
-            groups[random.nextInt(numGroups)]++;
+            groups[getRandom().nextInt(numGroups)]++;
         }
 
         return groups;
