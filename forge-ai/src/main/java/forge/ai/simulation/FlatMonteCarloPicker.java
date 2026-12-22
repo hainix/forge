@@ -127,8 +127,13 @@ public final class FlatMonteCarloPicker {
         Long own;
         long copyNanos;
         long opponentNanos;
+        /** moxgate 0267: the rollout stops after the AI's own turn when that value is below this; set by the search, null = never. */
+        Long gate;
+        boolean gated;
 
         void reset() {
+            gate = null;
+            gated = false;
             problem = "?";
             own = null;
             copyNanos = 0;
@@ -368,6 +373,17 @@ public final class FlatMonteCarloPicker {
          * keeps it.
          */
         public long winCheckNanos = 0;
+        /**
+         * moxgate 0267 (cheap search): a line more than this behind the best line of the round after the AI's own turn (the
+         * heuristics' line counts with its bonus) skips the opponent's look-ahead turn and drops out; 0 = off. Needs the results in
+         * order, so it is off with {@link #rolloutThreads} above 1. The heuristics' own line always gets its whole rollout.
+         */
+        public int lookaheadGate = 0;
+        /**
+         * moxgate 0267: in round 1, once this many racing lines gave exactly their first sample again, nothing random is left:
+         * the other lines are taken as repeated and the search ends; 0 = off. Off with more than one thread as well.
+         */
+        public int repeatCheckLines = 0;
         /** moxgate 0265: this search only looks for a line that wins outright; anything else keeps the heuristics' play. */
         public boolean winsOnly = false;
 
@@ -477,6 +493,8 @@ public final class FlatMonteCarloPicker {
             cfg.stopWhenRepeated = ai.getBoolProperty(AiProps.FLAT_MC_STOP_REPEATED);
             cfg.rolloutThreads = intProp(ai, AiProps.FLAT_MC_THREADS, 1, 16);
             cfg.skipStaticInRollouts = ai.getBoolProperty(AiProps.FLAT_MC_SKIP_STATIC);
+            cfg.lookaheadGate = intProp(ai, AiProps.FLAT_MC_LOOKAHEAD_GATE, 0, 100000);
+            cfg.repeatCheckLines = intProp(ai, AiProps.FLAT_MC_REPEAT_CHECK, 0, 100);
             cfg.winCheckNanos = TimeUnit.MILLISECONDS.toNanos(intProp(ai, AiProps.FLAT_MC_WIN_CHECK_MS, 0, 10000));
             cfg.plan = ai.deckPlan(player);
             cfg.riskWeightPercent = cfg.riskWeightPercent * cfg.plan.riskPercent / 100;
@@ -852,6 +870,8 @@ public final class FlatMonteCarloPicker {
             // the search sees the same samples in the same order either way.
             final List<Pending> pending = new ArrayList<>();
             boolean stop = false;
+            long bestOwn = Long.MIN_VALUE;  // moxgate 0267: the best value after the AI's own turn so far this round
+            int repeats = 0;                // moxgate 0267: racing lines of round 1 that repeated their first sample; -1 = one did not
             for (int c = 0; c <= active; c++) {
                 if (c < active) {
                     if (invalid[c] || pruned[c]) {
@@ -902,6 +922,9 @@ public final class FlatMonteCarloPicker {
                             }
                         } else {
                             note().reset();
+                            if (cfg.lookaheadGate > 0 && !split && c > 0 && bestOwn != Long.MIN_VALUE) {
+                                note().gate = bestOwn - cfg.lookaheadGate;
+                            }
                             final Long value = !aimed ? null : rollout(player, cand, seed, rcfg, playoutPlays, mode);
                             pending.add(new Pending(c, stillWanted, aimed, System.nanoTime() - t0, new Outcome(value, note(), 0), null));
                         }
@@ -939,14 +962,25 @@ public final class FlatMonteCarloPicker {
                     if (value == null) {
                         invalid[pc] = true;
                         FlatMonteCarloStats.noteUnsimulatable(cand.label() + (!pd.stillWanted ? " [revalidate]" : !pd.aimed ? " [target]" : " [" + o.problem + "]"));
+                    } else if (o.gated) {
+                        pruned[pc] = true;
+                        prunedCount++;
                     } else {
+                        if (o.own != null) {
+                            bestOwn = Math.max(bestOwn, o.own + (pc == 0 ? bonus0 : 0));
+                        }
                         sum[pc] += value;
                         vals[pc][count[pc]] = value;
                         count[pc]++;
-                        if (value == WIN_VALUE && !cand.isHold()) {
+                        if (r == 1 && repeats >= 0) {
+                            repeats = count[pc] == 2 && vals[pc][0] == vals[pc][1] ? repeats + 1 : -1;
+                        }
+                        if (value == WIN_VALUE && (!cand.isHold() || mode == Mode.MAIN)) {
                             // This line wins the game outright: nothing needs comparing, and waiting only wastes time.
+                            // moxgate 0266: going to combat counts as well. When the attack is lethal anyway every line "wins", and
+                            // taking the first one that is not a hold moved an Equip {0} back and forth until the budget ran out.
                             cancelFrom(pending, i + 1);
-                            return observed(cfg, new Result(cand.sa, false, true, Math.max(evaluated, pc + 1), rollouts,
+                            return observed(cfg, new Result(cand.sa, cand.isHold(), true, Math.max(evaluated, pc + 1), rollouts,
                                     System.nanoTime() - start, "wins", prunedCount, cand.target), pc);
                         }
                     }
@@ -955,6 +989,16 @@ public final class FlatMonteCarloPicker {
                     }
                 }
                 pending.clear();
+                if (cfg.repeatCheckLines > 0 && !split && r == 1 && repeats >= cfg.repeatCheckLines) {
+                    for (int k = 0; k < evaluated; k++) {
+                        if (!invalid[k] && !pruned[k] && count[k] == 1) {
+                            vals[k][1] = vals[k][0];
+                            sum[k] += vals[k][0];
+                            count[k] = 2;
+                        }
+                    }
+                    break rounds; // moxgate 0267: nothing random is left, the lines not replayed would repeat as well
+                }
                 if (stop) {
                     break rounds;
                 }
@@ -2138,6 +2182,10 @@ public final class FlatMonteCarloPicker {
         if (cfg.opponentLookaheadPercent <= 0 || own == null || own == WIN_VALUE || own == LOSS_VALUE) {
             return own;
         }
+        if (note().gate != null && own < note().gate) {
+            note().gated = true;
+            return own; // moxgate 0267: too far behind for the opponent's turn to matter; the search drops the line
+        }
         final long opponentStart = System.nanoTime();
         try {
             return withOpponentTurn(simGame, simAi, cand, cfg, playoutPlays, own);
@@ -3248,6 +3296,7 @@ public final class FlatMonteCarloPicker {
         final long copyNanos;
         final long opponentNanos;
         final String problem;
+        final boolean gated;
         /** Time spent on the worker; 0 for a rollout played whole on the game thread (its time is the pending entry's). */
         final long nanos;
 
@@ -3257,6 +3306,7 @@ public final class FlatMonteCarloPicker {
             this.copyNanos = n.copyNanos;
             this.opponentNanos = n.opponentNanos;
             this.problem = n.problem;
+            this.gated = n.gated;
             this.nanos = nanos;
         }
     }

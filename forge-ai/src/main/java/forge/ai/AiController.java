@@ -117,6 +117,8 @@ public class AiController {
     // flat Monte Carlo bookkeeping: time spent on rollouts during one turn, to keep slow devices responsive
     private int flatMcTurn = -1;
     private long flatMcTurnSpentNanos;
+    /** moxgate 0266: what the search already took this turn, and from which position. */
+    private final SearchRepeatGuard flatMcRepeats = new SearchRepeatGuard();
     private FlatMonteCarloPicker.Result lastFlatMcResult;
     /** Circuit breaker: Monte Carlo switches itself off for this player after repeated errors or hopeless slowness. */
     private int flatMcErrors;
@@ -2468,7 +2470,23 @@ public class AiController {
         return saveCantrips && ComboGuard.isCantrip(sa) ? "cantrip-saved" : null;
     }
 
-    private SpellAbility refineWithFlatMonteCarlo(final List<SpellAbility> approvedIn, final List<SpellAbility> extras,
+    /**
+     * moxgate 0266: a main phase play the search already took from this very position this turn led straight back here, so it is not
+     * offered again. The rest is {@link #compareWithFlatMonteCarlo}.
+     */
+    private SpellAbility refineWithFlatMonteCarlo(final List<SpellAbility> approvedIn, final List<SpellAbility> extrasIn,
+                                                  final FlatMonteCarloPicker.Config cfg, final FlatMonteCarloPicker.Mode mode) {
+        if (cfg == null || mode != FlatMonteCarloPicker.Mode.MAIN) {
+            return compareWithFlatMonteCarlo(approvedIn, extrasIn, cfg, mode);
+        }
+        final List<SpellAbility> approved = flatMcRepeats.fresh(game, approvedIn);
+        extrasIn.retainAll(flatMcRepeats.fresh(game, extrasIn));
+        final SpellAbility chosen = compareWithFlatMonteCarlo(approved, extrasIn, cfg, mode);
+        flatMcRepeats.taken(chosen);
+        return chosen;
+    }
+
+    private SpellAbility compareWithFlatMonteCarlo(final List<SpellAbility> approvedIn, final List<SpellAbility> extras,
                                                   final FlatMonteCarloPicker.Config cfg, final FlatMonteCarloPicker.Mode mode) {
         if (approvedIn.isEmpty() && extras.isEmpty()) {
             return null;

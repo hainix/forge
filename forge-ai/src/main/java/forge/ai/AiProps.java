@@ -194,6 +194,10 @@ public enum AiProps {
     FLAT_MC_SKIP_STATIC("false"),
     /** moxgate 0265: once the turn budget is spent, still look this long for a line that wins outright (0 = no search, as before). */
     FLAT_MC_WIN_CHECK_MS("0"),
+    /** moxgate 0267: a line this far behind the round's best after its own turn skips the opponent's look-ahead turn (0 = off). */
+    FLAT_MC_LOOKAHEAD_GATE("0"),
+    /** moxgate 0267: once this many lines repeat their first sample exactly in round 1, take the rest as repeated (0 = off). */
+    FLAT_MC_REPEAT_CHECK("0"),
     /** off, auto (read the deck) or one of aggro, burn, control, combo, ramp, midrange. */
     FLAT_MC_DECK_PLAN("auto"),
     /** Mulligan and bottom cards by the deck plan (see OpeningHand); also part of maximum strength. */
